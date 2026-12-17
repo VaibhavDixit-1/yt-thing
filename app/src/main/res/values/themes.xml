@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.YtThing" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#131313</item>
+        <item name="android:statusBarColor">#131313</item>
+        <item name="android:navigationBarColor">#131313</item>
+    </style>
+</resources>
