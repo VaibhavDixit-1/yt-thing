@@ -594,7 +594,7 @@ private fun TodayScreen(
             }
         }
 
-        items(state.picks, key = { "${it.idx}_${it.vid}" }) { pick ->
+        items(state.picks, key = { "${it.idx}_${it.url}" }) { pick ->
             val faded = pick.done || pick.skipped
             Surface(
                 color = Surface1,
