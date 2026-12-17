@@ -23,7 +23,7 @@ jobs:
       - uses: android-actions/setup-android@v4
 
       - name: Build Debug APK
-        run: ./gradlew assembleDebug --no-daemon
+        run: ./gradlew assembleDebug --no-daemon --console=plain
 
       - name: Upload yt-thing APK
         uses: actions/upload-artifact@v4

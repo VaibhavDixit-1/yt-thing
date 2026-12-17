@@ -22,11 +22,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.DateRange
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.List
+import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
@@ -43,7 +42,6 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.lifecycleScope
 import com.chaquo.python.PyObject
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
@@ -335,7 +333,7 @@ private fun YtThingApp(
                     NavigationBarItem(
                         selected = tab == 1,
                         onClick = { tab = 1 },
-                        icon = { Icon(Icons.Rounded.List, contentDescription = "Playlists") },
+                        icon = { Icon(Icons.Rounded.Menu, contentDescription = "Playlists") },
                         label = { Text("Playlists", fontSize = 12.sp) },
                         colors = NavigationBarItemDefaults.colors(
                             selectedIconColor = TextMain,
@@ -906,8 +904,11 @@ private fun PlaylistFormDialog(
                         singleLine = true,
                         modifier = Modifier.weight(1f),
                     )
-                    IconButton(onClick = { openDatePicker() }) {
-                        Icon(Icons.Rounded.DateRange, contentDescription = "Pick due date", tint = TextMain)
+                    TextButton(
+                        onClick = { openDatePicker() },
+                        colors = ButtonDefaults.textButtonColors(contentColor = TextMain),
+                    ) {
+                        Text("Pick", fontSize = 13.sp)
                     }
                     if (dueStr.isNotBlank()) {
                         IconButton(onClick = { dueStr = "" }) {
@@ -998,7 +999,7 @@ private fun SettingsDialog(
                         FilterChip(
                             selected = restDay == d,
                             onClick = { restDay = d },
-                            label = { Text(if (d.isEmpty()) "None" else d.replaceFirstChar(Char::uppercase), fontSize = 11.sp) },
+                            label = { Text(if (d.isEmpty()) "None" else d.replaceFirstChar { it.uppercase() }, fontSize = 11.sp) },
                         )
                     }
                 }
