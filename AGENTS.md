@@ -1,15 +1,15 @@
 # AGENTS.md
 
-Daily YouTube scheduler (`yt`) for Linux, Termux, and Android (native Jetpack Compose APK via Chaquopy). Reduces decision fatigue by turning tracked playlists into a small, backlog-free daily watch list.
+Daily YouTube scheduler (called `yt-thing`) for Linux (CLI / `yt.py` script), and Android (native Jetpack Compose APK via Chaquopy). Reduces decision fatigue by turning tracked playlists into a small, backlog-free daily watch list.
 
 ## Documentation Map
 
-| File | Purpose | Authority |
-| :--- | :--- | :--- |
-| [README.md](./README.md) | Overview, quickstart, syntax cheatsheet, commands | Summary |
-| [SPEC.md](./SPEC.md) | Exact behavior, syntax, scheduling rules, URLs, CLI, edge cases | **Source of truth** |
-| [ARCHITECTURE.md](./ARCHITECTURE.md) | Refined module tree, data models, pipeline, storage, `yt-dlp` boundary | Technical design |
-| [PLAN.md](./PLAN.md) | Refactor & implementation phases, test plan, deferred ideas | Execution roadmap |
+| File                                 | Purpose                                                                | Authority           |
+| :----------------------------------- | :--------------------------------------------------------------------- | :------------------ |
+| [README.md](./README.md)             | Overview, quickstart, syntax cheatsheet, commands                      | Summary             |
+| [SPEC.md](./SPEC.md)                 | Exact behavior, syntax, scheduling rules, URLs, CLI, edge cases        | **Source of truth** |
+| [ARCHITECTURE.md](./ARCHITECTURE.md) | Refined module tree, data models, pipeline, storage, `yt-dlp` boundary | Technical design    |
+| [PLAN.md](./PLAN.md)                 | Refactor & implementation phases, test plan, deferred ideas            | Execution roadmap   |
 
 ## Working Rules
 

@@ -1,7 +1,7 @@
-# YT Scheduler (`yt`)
+# yt-thing
 
 A zero-friction daily YouTube scheduler for Linux, Termux, and Android (APK).
-Instead of staring at dozens of playlists and burning out choosing what to watch, `yt` gives you today's exact next videos—chunked if long, paced by deadlines if urgent, logged as markdown checkboxes, and linked into a single play-all URL.
+Instead of staring at dozens of playlists and burning out choosing what to watch, yt-thing gives you today's exact next videos—chunked if long, paced by deadlines if urgent, logged as markdown checkboxes, and linked into a single play-all URL.
 
 ## Design Principles
 

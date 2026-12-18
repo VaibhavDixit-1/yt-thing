@@ -1,12 +1,12 @@
 # Behavioral Specification (`SPEC.md`)
 
-Authoritative specification for `yt`. Everything not listed here is either an internal default in `constants.py` or explicitly out of scope in [PLAN.md](./PLAN.md).
+Authoritative specification for `yt-thing` / `yt.py`. Everything not listed here is either an internal default in `constants.py` or explicitly out of scope in [PLAN.md](./PLAN.md).
 
 ---
 
 ## 1. Design Compromises & Automation
 
-To keep `yt` predictable and low-friction:
+To keep `yt-thing` predictable and low-friction:
 1. **Compromised (removed from user surface)**:
    - Manual tuning knobs (`min`, `max`, `chunk`, `chunk_min`, `boost_cap`, `easy_max`, `max_link_ids`, `bars`, `area_tags`, `celebrate`, `features`, `log_format`, `source`) are internal constants, not user config keys.
    - `embed` chunk links (`youtube.com/embed/...`) are removed; all chunk links use `?t=START` on `youtu.be`.
@@ -198,7 +198,7 @@ Reverse chronological (`## Week <ISO>` newest first, `### <Month> <Day><ord>` ne
 
 ### Placement, Cleanup & Sync Rules
 - **Placement**: Reuse existing week/day headings if present; else insert new week at top (below title/frontmatter) and new day at top of its week. Generated items sit above any hand-written notes under that day.
-- **Cleanup (on new day generation only)**: Remove earlier unchecked `- [ ]` lines matching `yt`'s link format and old `▶` play-all lines. Keep all `- [x]` history, `✦ Finished:` lines, and hand-written notes. Remove emptied day/week headings.
+- **Cleanup (on new day generation only)**: Remove earlier unchecked `- [ ]` lines matching `yt-thing`'s link format and old `▶` play-all lines. Keep all `- [x]` history, `✦ Finished:` lines, and hand-written notes. Remove emptied day/week headings.
 - **Sync**: Scanning the last `30` days of the watchlog on every command:
   - A `- [x]` on a whole video marks `state.watched[vid] = today`.
   - A `- [x]` on a chunk moves `state.resume[vid]` forward to the chunk end (never backward).
@@ -224,7 +224,7 @@ Reverse chronological (`## Week <ISO>` newest first, `### <Month> <Day><ord>` ne
   - `set NAME [tokens...]` (`edit`): Updates scheduling tokens on a bookmark line (prompts interactively if tokens omitted; `clear` resets to defaults).
   - `pause NAME` / `unpause NAME` / `rm NAME` (`remove`): Pauses, unpauses, or removes a bookmark line with `.bak` backup.
   - `config [KEY [VALUE]]`: Views or validates and updates `config.md` settings from the CLI.
-  - **New/edited bookmark onboarding**: When `yt` detects a newly pasted bookmark in `yt-bookmarks.md` with no explicit schedule, it prints what it understands (`ordered · 1/day (default)`) and, on a TTY, offers a one-line prompt to configure it before generating today's list. When an existing line's schedule tokens change, it notes the updated plain-English understanding.
+  - **New/edited bookmark onboarding**: When `yt-thing` detects a newly pasted bookmark in `yt-bookmarks.md` with no explicit schedule, it prints what it understands (`ordered · 1/day (default)`) and, on a TTY, offers a one-line prompt to configure it before generating today's list. When an existing line's schedule tokens change, it notes the updated plain-English understanding.
   - `snooze NAME DAYS`, `watched URL`, `reset NAME`, `refresh`, `doctor`, `install`, `init`, `list`, `link`, `open`, `go`, `help [CMD]`.
 
 ---
