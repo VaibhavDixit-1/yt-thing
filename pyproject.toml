@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "yt-thing"
+version = "2.0.0"
+description = "Zero-friction daily YouTube scheduler for Linux, Termux, and Android"
+readme = "README.md"
+license = { file = "LICENSE.txt" }
+requires-python = ">=3.10"
+dependencies = ["yt-dlp"]
+
+[project.scripts]
+yt = "ytlib.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["ytlib*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

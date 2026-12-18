@@ -1,0 +1,83 @@
+{
+ "playlists": {
+  "PLGUITAR": {
+   "title": "Guitar course",
+   "skipped": 0,
+   "entries": [
+    {
+     "id": "g0000000001",
+     "title": "Intro",
+     "dur": 720
+    },
+    {
+     "id": "g0000000002",
+     "title": "Open chords",
+     "dur": 840
+    },
+    {
+     "id": "g0000000003",
+     "title": "Strumming",
+     "dur": 1200
+    },
+    {
+     "id": "g0000000004",
+     "title": "Deep dive",
+     "dur": 7200
+    },
+    {
+     "id": "g0000000005",
+     "title": "Outro",
+     "dur": 600
+    }
+   ]
+  },
+  "PLGATE": {
+   "title": "Signals",
+   "skipped": 0,
+   "entries": [
+    {
+     "id": "s0000000001",
+     "title": "Sig one",
+     "dur": 900
+    },
+    {
+     "id": "s0000000002",
+     "title": "Sig two",
+     "dur": 1100
+    },
+    {
+     "id": "s0000000003",
+     "title": "Sig three",
+     "dur": 1000
+    }
+   ]
+  },
+  "PLSHORT": {
+   "title": "Tiny",
+   "skipped": 0,
+   "entries": [
+    {
+     "id": "t0000000001",
+     "title": "T one",
+     "dur": 300
+    },
+    {
+     "id": "t0000000002",
+     "title": "T two",
+     "dur": 300
+    }
+   ]
+  }
+ },
+ "videos": {
+  "vvvvvvvvvvv": {
+   "title": "Solo video",
+   "dur": 480
+  }
+ },
+ "fail": [
+  "PLGUITAR",
+  "PLGATE",
+  "PLSHORT"
+ ]
+}
