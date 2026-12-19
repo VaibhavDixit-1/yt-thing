@@ -1,13 +1,33 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+    <!-- Subtle dark track ring -->
     <path
-        android:fillColor="#E06C58"
-        android:pathData="M32,37h44a8,8 0 0,1 8,8v18a8,8 0 0,1 -8,8h-44a8,8 0 0,1 -8,-8v-18a8,8 0 0,1 8,-8z" />
+        android:pathData="M54,33 A21,21 0 1,1 54,75 A21,21 0 1,1 54,33"
+        android:strokeWidth="3.6"
+        android:strokeColor="#2B2B30" />
+    <!-- Daily schedule coral arc (235 deg) -->
     <path
-        android:fillColor="#EDEDED"
-        android:pathData="M48,46l17,8l-17,8z" />
+        android:pathData="M54,33 A21,21 0 1,1 36.8,66.05"
+        android:strokeWidth="3.8"
+        android:strokeLineCap="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="54"
+                android:startY="33"
+                android:endX="36.8"
+                android:endY="66.05"
+                android:startColor="#EE7D68"
+                android:endColor="#D65A45" />
+        </aapt:attr>
+    </path>
+    <!-- Optically centered rounded play triangle -->
+    <path
+        android:fillColor="#F3F3F5"
+        android:pathData="M49.00,47.20 Q49.00,45.20 50.73,46.20 L62.47,53.00 Q64.20,54.00 62.47,55.00 L50.73,61.80 Q49.00,62.80 49.00,60.80 Z" />
 </vector>
