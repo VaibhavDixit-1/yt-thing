@@ -37,7 +37,7 @@ fun PillButton(
     enabled: Boolean = true,
     containerColor: Color = Accent,
     contentColor: Color = Bg,
-    contentPadding: PaddingValues = PaddingValues(horizontal = 16.dp, vertical = 5.dp),
+    contentPadding: PaddingValues = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
     content: @Composable RowScope.() -> Unit,
 ) {
     Button(
@@ -61,7 +61,7 @@ fun SecondaryPillButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
-    contentPadding: PaddingValues = PaddingValues(horizontal = 14.dp, vertical = 5.dp),
+    contentPadding: PaddingValues = PaddingValues(horizontal = 15.dp, vertical = 4.dp),
     content: @Composable RowScope.() -> Unit,
 ) {
     PillButton(
@@ -82,7 +82,7 @@ fun OutlinePillButton(
     enabled: Boolean = true,
     borderColor: Color = SubtleBorder,
     contentColor: Color = TextMain,
-    contentPadding: PaddingValues = PaddingValues(horizontal = 14.dp, vertical = 5.dp),
+    contentPadding: PaddingValues = PaddingValues(horizontal = 15.dp, vertical = 4.dp),
     content: @Composable RowScope.() -> Unit,
 ) {
     OutlinedButton(
@@ -127,12 +127,12 @@ fun AppPill(
         Text(
             text = text,
             color = contentColor,
-            fontSize = 11.sp,
-            lineHeight = 14.sp,
+            fontSize = 12.sp,
+            lineHeight = 15.sp,
             fontWeight = fontWeight,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = 9.dp, vertical = 2.dp),
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
         )
     }
 }
