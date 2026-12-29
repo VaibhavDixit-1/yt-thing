@@ -323,12 +323,15 @@ def cmd_more(ctx, args):
         return
     ctx.lib.ensure([bm])
     added = 0
+    slot = scheduler.make_slot(bm, 0, ctx)
     for _ in range(n):
-        slot = scheduler.make_slot(bm, 0, ctx)
         p = scheduler.pick_one_for_slot(slot, ctx)
         if p is None:
             ctx.say(C.MSG["more_none"].format(title=ctx.lib.title(bm)))
             break
+        p.reason = "manual: more"
+        slot.picks.append(p)
+        slot.total += p.dur
         actions.add_picks(ctx, [p])
         added += 1
     if added:
@@ -371,6 +374,7 @@ def cmd_easy(ctx, args):
     if pick is None:
         ctx.say(C.MSG["easy_none"])
         return
+    pick.reason = "manual: easy"
     actions.add_picks(ctx, [pick])
     ctx.state.push_history({"op": "easy", "n": 1})
     show_list(ctx)
@@ -717,6 +721,8 @@ def cmd_why(ctx, args):
     if not ctx.bookmarks:
         ctx.say(C.MSG["no_bookmarks"])
         return
+    hb_by_key = {h.get("key"): h for h in ctx.today.held_back}
+    generated_today = ctx.today.date == ctx.day_iso
     for bm in ctx.bookmarks:
         ctx.say(ctx.ui.bold(f"{bm.area} / {ctx.lib.title(bm)}"))
         ctx.say(f"  schedule: {ctx.ui.describe_schedule(bm, ctx)}")
@@ -728,14 +734,25 @@ def cmd_why(ctx, args):
         ctx.say(f"  {t} usable videos, {w} watched, {c.get('skipped', 0)} hidden")
         block = scheduler.explain_blockers(bm, ctx)
         picks = [p for p in ctx.today.items if p.key == bm.key and not p.skipped]
-        if block:
+        hb = hb_by_key.get(bm.key)
+        if picks:
+            ctx.say(
+                "  today: "
+                + " + ".join(
+                    f"{p.title} {T.fmt_dur(p.dur)} ({p.reason})" if p.reason else f"{p.title} {T.fmt_dur(p.dur)}"
+                    for p in picks
+                )
+            )
+        elif hb:
+            ctx.say(f"  held back today: {hb.get('reason', 'capped')}")
+        elif block:
             ctx.say("  sits out today: " + ", ".join(block))
-        elif picks:
-            ctx.say("  today: " + " + ".join(f"{p.title} {T.fmt_dur(p.dur)}" for p in picks))
         elif not ctx.lib.candidates(bm):
             ctx.say("  nothing left unwatched")
+        elif not generated_today:
+            ctx.say("  not generated yet")
         else:
-            ctx.say("  held back today by daily cap (daily_videos / daily_budget) or not generated yet")
+            ctx.say("  not scheduled today")
 
 
 @command("status", "Inspect", "yt status", "per-playlist progress, time left, ETA, due & snoozes")
@@ -766,10 +783,11 @@ def cmd_status(ctx, args):
             if b.due < ctx.day:
                 bits.append(ctx.ui.red("overdue"))
             else:
-                dl = scheduler.days_left(b, b.due, ctx)
-                need = left / dl
+                dl, _, need, need_vids = scheduler.due_pace(b, ctx)
                 flag = f"due {b.due.isoformat()}"
-                if ctx.config.daily_budget > 0 and need > ctx.config.daily_budget:
+                over_b = ctx.config.daily_budget > 0 and need > ctx.config.daily_budget
+                over_v = ctx.config.daily_videos > 0 and need_vids > ctx.config.daily_videos
+                if over_b or over_v:
                     flag += f", behind: needs {T.fmt_dur(need)}/day"
                 bits.append(flag)
         until = ctx.state.snooze.get(b.key)

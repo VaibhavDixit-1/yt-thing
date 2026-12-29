@@ -1,11 +1,19 @@
-"""Cohesive 4-stage daily scheduler: filter -> slots -> 2-pass allocate -> order."""
+"""Cohesive 4-stage daily scheduler: filter -> slots -> priority allocate -> within-tier order."""
 from __future__ import annotations
 import datetime as dt
 import math
+import random
 from typing import List
 from . import constants as C
 from . import timeutil as T
 from .models import Bookmark, DayPlan, Entry, Pick, Slot
+
+
+def slot_rng(ctx, key: str) -> random.Random:
+    """Deterministic per-(date, playlist) RNG so regen and multi-device runs match."""
+    seed = getattr(ctx, "seed", None)
+    token = f"{seed}:{ctx.day_iso}:{key}" if seed is not None else f"{ctx.day_iso}:{key}"
+    return random.Random(token)
 
 
 def taken_ids(ctx) -> set[str]:
@@ -25,12 +33,22 @@ def day_allowed(bm: Bookmark, date: dt.date, cfg) -> bool:
 
 
 def days_left(bm: Bookmark, due: dt.date, ctx) -> int:
+    until = ctx.state.snooze.get(bm.key)
     n, d = 0, ctx.day
     while d <= due:
-        if day_allowed(bm, d, ctx.config):
+        if day_allowed(bm, d, ctx.config) and not (until and d.isoformat() <= until):
             n += 1
         d += dt.timedelta(days=1)
     return max(1, n)
+
+
+def due_pace(bm: Bookmark, ctx) -> tuple[int, int, float, float]:
+    """Return (days_left, pace_days, need_sec_per_day, need_vids_per_day) for a due bookmark."""
+    dl = days_left(bm, bm.due, ctx)
+    pace_days = max(1, dl - 1)
+    rem_sec = ctx.lib.remaining_sec(bm)
+    rem_vids = len(ctx.lib.candidates(bm))
+    return dl, pace_days, rem_sec / pace_days, rem_vids / pace_days
 
 
 def filter_active(bms: List[Bookmark], ctx) -> List[Bookmark]:
@@ -65,7 +83,15 @@ def explain_blockers(bm: Bookmark, ctx) -> List[str]:
     return reasons
 
 
-def make_pick(bm: Bookmark, e: Entry, start: int = 0, end: int | None = None, part: int = 1, parts: int = 1) -> Pick:
+def make_pick(
+    bm: Bookmark,
+    e: Entry,
+    start: int = 0,
+    end: int | None = None,
+    part: int = 1,
+    parts: int = 1,
+    reason: str = "",
+) -> Pick:
     dur = (end if end is not None else e.dur) - start
     return Pick(
         vid=e.id,
@@ -80,48 +106,63 @@ def make_pick(bm: Bookmark, e: Entry, start: int = 0, end: int | None = None, pa
         end=end,
         part=part,
         parts=parts,
+        reason=reason,
     )
 
 
 def shape_entry(slot: Slot, e: Entry, ctx) -> Pick | None:
-    """Turn an Entry into a whole Pick or a chunked Pick respecting slot budget and resume."""
+    """Turn an Entry into a whole Pick or chunked Pick.
+
+    Caps are strict; the only overshoot allowed is the first pick of an empty slot
+    (including absorbing a <= 10m tail so a 40m video doesn't leave a 10m crumb).
+    """
     st = ctx.state
     resume = st.resume.get(e.id, 0)
     if resume >= e.dur:
         resume = 0
     remaining = e.dur - resume
     done_parts = st.chunks.get(e.id, 0)
-    room = slot.max_t - slot.total
+    budget = slot.effective_budget
 
-    if remaining <= room:
-        if resume == 0:
-            return make_pick(slot.bm, e)
-        return make_pick(slot.bm, e, start=resume, end=None, part=done_parts + 1, parts=done_parts + 1)
-
-    if slot.picks and slot.time_target is not None and slot.total >= slot.min_t:
-        return None
-
-    raw_size = (slot.time_target - slot.total) if slot.time_target is not None else C.DEFAULT_CHUNK_SEC
-    size = max(C.CHUNK_MIN_SEC, (int(raw_size) // C.CHUNK_ROUND_SEC) * C.CHUNK_ROUND_SEC)
-    tail = remaining - size
-    if 0 < tail < C.CHUNK_MIN_SEC:
-        size = remaining - C.CHUNK_MIN_SEC if remaining - C.CHUNK_MIN_SEC >= C.CHUNK_MIN_SEC else remaining
-
-    if size >= remaining:
-        end = None
-    else:
+    if not slot.picks:
+        size = max(C.CHUNK_MIN_SEC, (int(budget) // C.CHUNK_ROUND_SEC) * C.CHUNK_ROUND_SEC)
+        if remaining <= size + C.CHUNK_MIN_SEC:
+            if resume == 0:
+                return make_pick(slot.bm, e, reason=slot.reason)
+            return make_pick(
+                slot.bm, e, start=resume, end=None,
+                part=done_parts + 1, parts=done_parts + 1, reason=slot.reason,
+            )
         end = resume + size
+    else:
+        room = budget - slot.total
+        if room <= 0:
+            return None
+        if remaining <= room:
+            if resume == 0:
+                return make_pick(slot.bm, e, reason=slot.reason)
+            return make_pick(
+                slot.bm, e, start=resume, end=None,
+                part=done_parts + 1, parts=done_parts + 1, reason=slot.reason,
+            )
+        if room < C.CHUNK_MIN_SEC:
+            return None
+        size = (int(room) // C.CHUNK_ROUND_SEC) * C.CHUNK_ROUND_SEC
+        tail = remaining - size
+        if 0 < tail < C.CHUNK_MIN_SEC and remaining - C.CHUNK_MIN_SEC >= C.CHUNK_MIN_SEC:
+            size = remaining - C.CHUNK_MIN_SEC
+        end = None if size >= remaining else resume + size
 
     left = remaining - (e.dur - resume if end is None else end - resume)
-    est = slot.effective_budget
-    parts = done_parts + 1 + (math.ceil(left / est) if left > 0 else 0)
-    return make_pick(slot.bm, e, start=resume, end=end, part=done_parts + 1, parts=parts)
+    parts = done_parts + 1 + (math.ceil(left / budget) if left > 0 else 0)
+    return make_pick(slot.bm, e, start=resume, end=end, part=done_parts + 1, parts=parts, reason=slot.reason)
 
 
 def pick_one_for_slot(slot: Slot, ctx) -> Pick | None:
     """Pick and shape the next single item for a slot without mutating taken_ids yet."""
     bm = slot.bm
     taken = taken_ids(ctx)
+    rng = slot_rng(ctx, bm.key)
     while True:
         cands = [e for e in ctx.lib.candidates(bm) if e.id not in taken]
         if not cands:
@@ -132,13 +173,15 @@ def pick_one_for_slot(slot: Slot, ctx) -> Pick | None:
             if in_prog:
                 cand = in_prog[0]
             else:
-                cand = ctx.rng.choice(cands)
-                if slot.picks and cand.dur + slot.total > slot.max_t:
-                    for _ in range(C.SHUFFLE_REDRAWS):
-                        alt = ctx.rng.choice(cands)
-                        if alt.dur + slot.total <= slot.max_t:
-                            cand = alt
-                            break
+                cand = rng.choice(cands)
+                if slot.picks and slot.time_target is not None:
+                    room = slot.time_target - slot.total
+                    if cand.dur > room:
+                        for _ in range(C.SHUFFLE_REDRAWS):
+                            alt = rng.choice(cands)
+                            if alt.dur <= room:
+                                cand = alt
+                                break
         else:
             cand = cands[0]
 
@@ -161,6 +204,7 @@ def make_slot(bm: Bookmark, index: int, ctx, existing_picks: List[Pick] | None =
     time_target: int | None
     tier = 2
     behind_need: int | None = None
+    reason = ""
 
     if bm.due is not None:
         if bm.due < ctx.day:
@@ -168,20 +212,17 @@ def make_slot(bm: Bookmark, index: int, ctx, existing_picks: List[Pick] | None =
             tier = 0
             count_cap = bm.daily
             time_target = bm.target
+            reason = f"overdue (due {bm.due.isoformat()})"
         else:
-            dl = days_left(bm, bm.due, ctx)
-            need = ctx.lib.remaining_sec(bm) / dl
-            desired = max(bm.target or 0, int(math.ceil(need)))
-            budget = ctx.config.daily_budget
-            if budget > 0 and desired > budget:
-                behind_need = int(math.ceil(need))
-                time_target = budget
-                tier = 0
-                ctx.note(C.MSG["behind"].format(title=ctx.lib.title(bm), need=T.fmt_dur(need)))
-            else:
-                time_target = desired
-                tier = 1
+            dl, _, need_sec, _ = due_pace(bm, ctx)
+            desired = max(bm.target or 0, int(math.ceil(need_sec)))
+            time_target = desired
+            tier = 1
             count_cap = None
+            reason = f"due in {dl}d, needs {T.fmt_dur(need_sec)}/day"
+            # remaining_sec already excludes today's done picks, so don't double-count seed_total
+            seed_total = 0
+            existing = []
     elif bm.target is not None:
         time_target = bm.target
         count_cap = bm.daily
@@ -192,6 +233,12 @@ def make_slot(bm: Bookmark, index: int, ctx, existing_picks: List[Pick] | None =
         count_cap = 1
         time_target = None
 
+    if not reason:
+        if not ctx.state.last_served.get(bm.key):
+            reason = "rotation: new playlist"
+        else:
+            reason = "rotation: least recently served"
+
     slot = Slot(
         bm=bm,
         index=index,
@@ -200,6 +247,7 @@ def make_slot(bm: Bookmark, index: int, ctx, existing_picks: List[Pick] | None =
         tier=tier,
         due=bm.due,
         behind_need=behind_need,
+        reason=reason,
         total=seed_total,
     )
     slot._existing_count = len(existing)  # type: ignore[attr-defined]
@@ -216,6 +264,37 @@ def build_slots(active: List[Bookmark], ctx, existing_picks: List[Pick] | None =
             _explain_empty(ctx, bm)
             continue
         slots.append(make_slot(bm, idx, ctx, existing_picks))
+
+    # Collective & individual feasibility check for on-time due playlists
+    on_time_due = [s for s in slots if s.due is not None and s.due >= ctx.day]
+    if on_time_due:
+        budget = ctx.config.daily_budget
+        max_vids = ctx.config.daily_videos
+        paces = {s.bm.key: due_pace(s.bm, ctx) for s in on_time_due}
+        total_sec = sum(paces[s.bm.key][2] for s in on_time_due)
+        total_vids = sum(paces[s.bm.key][3] for s in on_time_due)
+        sum_over_budget = budget > 0 and total_sec > budget
+        sum_over_vids = max_vids > 0 and total_vids > max_vids
+
+        for s in on_time_due:
+            dl, _, need_sec, need_vids = paces[s.bm.key]
+            ind_over = (budget > 0 and need_sec > budget) or (max_vids > 0 and need_vids > max_vids)
+            if ind_over or sum_over_budget or sum_over_vids:
+                s.tier = 0
+                s.behind_need = int(math.ceil(need_sec))
+                s.reason = f"due in {dl}d (behind), needs {T.fmt_dur(need_sec)}/day"
+                if budget > 0 and (s.time_target or 0) > budget:
+                    s.time_target = budget
+                if ind_over:
+                    ctx.note(C.MSG["behind"].format(title=ctx.lib.title(s.bm), need=T.fmt_dur(need_sec)))
+
+        if (sum_over_budget or sum_over_vids) and len(on_time_due) > 1:
+            parts = []
+            if sum_over_budget:
+                parts.append(f"{T.fmt_dur(total_sec)}/day vs {T.fmt_dur(budget)} budget")
+            if sum_over_vids:
+                parts.append(f"{total_vids:.1f} videos/day vs {max_vids} cap")
+            ctx.note("behind: combined due playlists need " + ", ".join(parts))
 
     slots.sort(
         key=lambda s: (
@@ -240,69 +319,93 @@ def _explain_empty(ctx, bm: Bookmark):
         ctx.note(C.MSG["all_watched"].format(title=ctx.lib.title(bm), n=n))
 
 
-def allocate(slots: List[Slot], ctx, existing_picks: List[Pick] | None = None) -> List[Pick]:
+def allocate(slots: List[Slot], ctx, existing_picks: List[Pick] | None = None) -> tuple[List[Pick], List[dict]]:
     done_existing = [p for p in (existing_picks or []) if p.done]
     used_videos = len(done_existing)
     used_budget = sum(p.dur for p in done_existing)
     max_videos = ctx.config.daily_videos
     max_budget = ctx.config.daily_budget
-    max_budget_pass1 = int(max_budget * C.MAX_RATIO) if max_budget > 0 else 0
+    hb_reason: dict[str, str] = {}
 
     def slot_satisfied(s: Slot) -> bool:
         ex = getattr(s, "_existing_count", 0)
         count_now = ex + len(s.picks)
         if s.count_cap is not None and count_now >= s.count_cap:
             return True
-        if s.time_target is not None and (s.picks or ex > 0) and s.total >= s.min_t:
+        if s.time_target is not None and (s.picks or ex > 0) and s.total >= s.time_target:
             return True
         if s.picks and s.picks[-1].is_chunk and s.bm.mode == "ordered":
             return True
         return False
 
-    # Pass 1: Breadth — give each eligible slot 1 pick in priority order
-    for s in slots:
+    def cap_blocker(dur: int | None = None) -> str | None:
         if max_videos > 0 and used_videos >= max_videos:
-            break
-        if max_budget > 0 and used_budget >= max_budget and used_videos > 0:
-            break
-        if slot_satisfied(s):
-            continue
+            return "capped by daily_videos"
+        if max_budget > 0 and used_videos > 0:
+            if dur is None and used_budget >= max_budget:
+                return "capped by daily_budget"
+            if dur is not None and used_budget + dur > max_budget:
+                return "capped by daily_budget"
+        return None
+
+    def try_add(s: Slot) -> bool:
+        nonlocal used_videos, used_budget
+        pre = cap_blocker()
+        if pre:
+            hb_reason.setdefault(s.bm.key, pre)
+            return False
         p = pick_one_for_slot(s, ctx)
         if p is None:
-            continue
-        if max_budget_pass1 > 0 and used_videos > 0 and used_budget + p.dur > max_budget_pass1:
-            continue
+            return False
+        post = cap_blocker(p.dur)
+        if post:
+            hb_reason.setdefault(s.bm.key, post)
+            return False
         s.picks.append(p)
         s.total += p.dur
         used_videos += 1
         used_budget += p.dur
         ctx.planned_ids.add(p.vid)
+        return True
 
-    # Pass 2: Depth — fulfill multi-video / time / due targets
+    # Phase A: Tier 0 & Tier 1 (due) slots allocate fully first
     for s in slots:
-        while True:
-            if max_videos > 0 and used_videos >= max_videos:
+        if s.tier not in (0, 1):
+            continue
+        while not slot_satisfied(s):
+            if not try_add(s):
                 break
-            if max_budget > 0 and used_budget >= max_budget:
-                break
-            if slot_satisfied(s):
-                break
-            p = pick_one_for_slot(s, ctx)
-            if p is None:
-                break
-            if max_budget_pass1 > 0 and used_budget + p.dur > max_budget_pass1:
-                break
-            s.picks.append(p)
-            s.total += p.dur
-            used_videos += 1
-            used_budget += p.dur
-            ctx.planned_ids.add(p.vid)
 
-    return order_picks([p for s in slots for p in s.picks])
+    # Phase B: Tier 2 breadth — 1 pick per slot in rotation order
+    for s in slots:
+        if s.tier != 2 or slot_satisfied(s):
+            continue
+        try_add(s)
+
+    # Phase C: Tier 2 depth — fulfill remaining daily / target from what remains
+    for s in slots:
+        if s.tier != 2:
+            continue
+        while not slot_satisfied(s):
+            if not try_add(s):
+                break
+
+    held_back = [
+        {
+            "key": s.bm.key,
+            "title": ctx.lib.title(s.bm),
+            "area": s.bm.area,
+            "reason": hb_reason[s.bm.key],
+        }
+        for s in slots
+        if not s.picks and s.bm.key in hb_reason
+    ]
+    tier_by_key = {s.bm.key: s.tier for s in slots}
+    return order_picks([p for s in slots for p in s.picks], tier_by_key), held_back
 
 
-def order_picks(picks: List[Pick]) -> List[Pick]:
-    """Group by playlist priority, moving the group with shortest lead video first (warm-up)."""
+def order_picks(picks: List[Pick], tier_by_key: dict[str, int] | None = None) -> List[Pick]:
+    """Group by playlist priority, moving the shortest-lead group first within each tier."""
     groups: dict[str, List[Pick]] = {}
     order: List[str] = []
     for p in picks:
@@ -310,23 +413,38 @@ def order_picks(picks: List[Pick]) -> List[Pick]:
             groups[p.key] = []
             order.append(p.key)
         groups[p.key].append(p)
-    if len(order) >= 2:
-        first = min(order, key=lambda k: groups[k][0].dur)
-        order.remove(first)
-        order.insert(0, first)
-    return [p for k in order for p in groups[k]]
+
+    if not tier_by_key:
+        if len(order) >= 2:
+            first = min(order, key=lambda k: groups[k][0].dur)
+            order.remove(first)
+            order.insert(0, first)
+        return [p for k in order for p in groups[k]]
+
+    reordered: List[str] = []
+    for tier in (0, 1, 2):
+        t_keys = [k for k in order if tier_by_key.get(k, 2) == tier]
+        if len(t_keys) >= 2:
+            first = min(t_keys, key=lambda k: groups[k][0].dur)
+            t_keys.remove(first)
+            t_keys.insert(0, first)
+        reordered.extend(t_keys)
+    return [p for k in reordered for p in groups[k]]
 
 
 def generate(ctx, existing_picks: List[Pick] | None = None) -> List[Pick]:
     ctx.planned_ids = set()
     active = filter_active(ctx.bookmarks, ctx)
     if not active:
+        ctx.today.held_back = []
         return []
     ctx.lib.ensure(active)
     slots = build_slots(active, ctx, existing_picks)
     if not slots:
+        ctx.today.held_back = []
         return []
-    picks = allocate(slots, ctx, existing_picks)
+    picks, held_back = allocate(slots, ctx, existing_picks)
+    ctx.today.held_back = held_back
     ctx.planned_ids = set()
     return picks
 

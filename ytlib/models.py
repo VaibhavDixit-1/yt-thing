@@ -69,6 +69,7 @@ class Pick:
     parts: int = 1
     done: bool = False
     skipped: bool = False
+    reason: str = ""
 
     @property
     def is_chunk(self) -> bool:
@@ -100,6 +101,7 @@ class Slot:
     tier: int = 2                      # 0 = overdue/behind, 1 = due, 2 = normal
     due: Optional[dt.date] = None
     behind_need: Optional[int] = None  # seconds/day if behind global budget
+    reason: str = ""
     picks: List[Pick] = field(default_factory=list)
     total: int = 0                     # seconds already allocated today
 
@@ -108,24 +110,13 @@ class Slot:
         from . import constants as C
         return self.time_target if self.time_target is not None else C.DEFAULT_CHUNK_SEC
 
-    @property
-    def min_t(self) -> int:
-        from . import constants as C
-        if self.time_target is None:
-            return 0
-        return int(self.time_target * C.MIN_RATIO)
-
-    @property
-    def max_t(self) -> int:
-        from . import constants as C
-        return int(self.effective_budget * C.MAX_RATIO)
-
 
 @dataclass
 class DayPlan:
     date: str = ""
     items: List[Pick] = field(default_factory=list)
     celebrations: List[dict] = field(default_factory=list)
+    held_back: List[dict] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, d) -> "DayPlan":
@@ -134,6 +125,7 @@ class DayPlan:
             d.get("date", ""),
             [Pick.from_dict(x) for x in d.get("items", [])],
             list(d.get("celebrations", [])),
+            list(d.get("held_back", [])),
         )
 
     def to_dict(self) -> dict:
@@ -141,4 +133,5 @@ class DayPlan:
             "date": self.date,
             "items": [p.to_dict() for p in self.items],
             "celebrations": self.celebrations,
+            "held_back": self.held_back,
         }

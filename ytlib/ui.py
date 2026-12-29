@@ -82,7 +82,24 @@ class UI:
             else:
                 mark = " "
                 txt = self.label(p)
-            out.append(f"{self.bold(str(i))} {mark} {txt}")
+            reason = f"  {self.dim(p.reason)}" if p.reason else ""
+            out.append(f"{self.bold(str(i))} {mark} {txt}{reason}")
+
+        budget_str = (
+            f"{T.fmt_dur(total)}/{T.fmt_dur(ctx.config.daily_budget)}"
+            if ctx.config.daily_budget > 0
+            else T.fmt_dur(total)
+        )
+        vid_str = (
+            f"{len(live)}/{ctx.config.daily_videos} videos"
+            if ctx.config.daily_videos > 0
+            else f"{len(live)} videos"
+        )
+        hb_count = len(ctx.today.held_back)
+        footer_parts = [budget_str, vid_str]
+        if hb_count:
+            footer_parts.append(f"{hb_count} held back")
+        out.append(self.dim(", ".join(footer_parts)))
 
         areas: List[str] = []
         for p in live:
@@ -111,10 +128,9 @@ class UI:
             if bm.due < ctx.day:
                 parts.append(f"overdue ({bm.due.isoformat()})")
             else:
-                dl = scheduler.days_left(bm, bm.due, ctx)
+                dl, _, need, _ = scheduler.due_pace(bm, ctx)
                 rem = ctx.lib.remaining_sec(bm)
                 if rem > 0:
-                    need = rem / dl
                     parts.append(f"due {bm.due.isoformat()} (needs ~{T.fmt_dur(need)}/day, {dl}d left)")
                 else:
                     parts.append(f"due {bm.due.isoformat()} ({dl}d left)")

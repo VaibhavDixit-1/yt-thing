@@ -68,8 +68,6 @@ CONFIG_HELP = {
 }
 
 # =================================================== INTERNAL TUNING CONSTANTS
-MIN_RATIO = 0.70
-MAX_RATIO = 1.30
 DEFAULT_CHUNK_SEC = 30 * 60
 CHUNK_MIN_SEC = 10 * 60
 CHUNK_ROUND_SEC = 60

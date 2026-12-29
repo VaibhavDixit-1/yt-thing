@@ -103,7 +103,12 @@ def add_picks(ctx, picks):
 
 def refill_from_held_area(ctx, skipped_pick) -> list:
     """Promote 1 pick only from a same-area playlist that got nothing today and fits budget."""
-    already_today = {p.key for p in ctx.today.items if not p.skipped}
+    live = [p for p in ctx.today.items if not p.skipped]
+    used_videos = len(live)
+    used_budget = sum(p.dur for p in live)
+    if ctx.config.daily_videos > 0 and used_videos >= ctx.config.daily_videos:
+        return []
+    already_today = {p.key for p in live}
     active = [
         b for b in scheduler.filter_active(ctx.bookmarks, ctx)
         if b.area == skipped_pick.area and b.key != skipped_pick.key and b.key not in already_today
@@ -114,9 +119,14 @@ def refill_from_held_area(ctx, skipped_pick) -> list:
     slots = scheduler.build_slots(active, ctx)
     for s in slots:
         p = scheduler.pick_one_for_slot(s, ctx)
-        if p is not None:
-            add_picks(ctx, [p])
-            return [p]
+        if p is None:
+            continue
+        if ctx.config.daily_budget > 0 and used_videos > 0 and used_budget + p.dur > ctx.config.daily_budget:
+            continue
+        p.reason = "promoted after skip"
+        ctx.today.held_back = [h for h in ctx.today.held_back if h.get("key") != p.key]
+        add_picks(ctx, [p])
+        return [p]
     return []
 
 

@@ -103,8 +103,11 @@ class Library:
         return watched, len(ents)
 
     def remaining_sec(self, bm: Bookmark) -> int:
+        cands = self.candidates(bm)
         res = self.ctx.state.resume
-        return sum(max(0, e.dur - res.get(e.id, 0)) for e in self.candidates(bm))
+        known = [e.dur for e in cands if e.dur > 0]
+        est_dur = int(sum(known) / len(known)) if known else C.DEFAULT_CHUNK_SEC
+        return sum(max(0, (e.dur if e.dur > 0 else est_dur) - res.get(e.id, 0)) for e in cands)
 
     def resolve(self, e: Entry) -> Entry | None:
         if e.dur > 0:

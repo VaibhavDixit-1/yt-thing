@@ -46,6 +46,7 @@ class Ctx:
         out=print,
         ask_fn=input,
         verbose: bool = False,
+        seed: str | None = None,
     ):
         self.paths = paths
         self.config = config
@@ -54,6 +55,7 @@ class Ctx:
         self.now = now
         self.day = day
         self.rng = rng
+        self.seed = seed
         self.dry = dry
         self.interactive = interactive
         self.no_prompt = no_prompt
@@ -183,7 +185,7 @@ def build(flags: dict, out=print, ask_fn=input) -> Ctx:
         day = T.effective_day(now, cfg.day_start)
 
     seed = flags["seed"] or os.environ.get("YT_SEED")
-    rng = random.Random(int(seed)) if seed else random.Random()
+    rng = random.Random(int(seed)) if seed else random.Random(day.isoformat())
     interactive = sys.stdin.isatty() and sys.stdout.isatty()
 
     src_name = flags["source"] or "ytdlp"
@@ -207,6 +209,7 @@ def build(flags: dict, out=print, ask_fn=input) -> Ctx:
         out=out,
         ask_fn=ask_fn,
         verbose=flags["verbose"],
+        seed=seed,
     )
     ctx.warnings.extend(early)
     for n in cfg_notes:
