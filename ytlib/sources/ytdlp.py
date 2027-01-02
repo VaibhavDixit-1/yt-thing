@@ -1,5 +1,6 @@
 """Playlist source backed by yt-dlp (Python API, falling back to CLI binary)."""
 from __future__ import annotations
+import importlib.util
 import json
 import shutil
 import subprocess
@@ -36,16 +37,30 @@ class YtDlpSource:
     pause = C.FETCH_PAUSE
 
     def __init__(self):
+        # Importing yt_dlp costs ~0.2s, so only check that it is available here
+        # (via find_spec / the binary) and import it on the first fetch.
+        self._mod = None
+        self._mod_loaded = False
         try:
-            import yt_dlp  # type: ignore
-            self._mod = yt_dlp
-        except ImportError:
-            self._mod = None
-            if not shutil.which("yt-dlp"):
-                raise RuntimeError("yt-dlp not found: pip install yt-dlp")
+            available = importlib.util.find_spec("yt_dlp") is not None
+        except (ImportError, ValueError):
+            available = False
+        if not available and not shutil.which("yt-dlp"):
+            raise RuntimeError("yt-dlp not found: pip install yt-dlp")
+
+    def _youtube_dl(self):
+        if not self._mod_loaded:
+            self._mod_loaded = True
+            try:
+                import yt_dlp  # type: ignore
+                self._mod = yt_dlp
+            except ImportError:
+                self._mod = None
+        return self._mod
 
     def _extract(self, url: str, flat: bool) -> dict:
-        if self._mod:
+        mod = self._youtube_dl()
+        if mod:
             opts = {
                 "quiet": True,
                 "no_warnings": True,
@@ -54,7 +69,7 @@ class YtDlpSource:
                 "extract_flat": "in_playlist" if flat else False,
                 "ignore_no_formats_error": True,
             }
-            with self._mod.YoutubeDL(opts) as ydl:
+            with mod.YoutubeDL(opts) as ydl:
                 return ydl.extract_info(url, download=False)
         cmd = ["yt-dlp", "--no-warnings", "--skip-download", "--dump-single-json"]
         cmd += ["--flat-playlist"] if flat else ["--ignore-no-formats-error"]

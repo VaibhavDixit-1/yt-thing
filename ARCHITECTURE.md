@@ -1,165 +1,77 @@
-# Architecture (`ARCHITECTURE.md`)
+# ARCHITECTURE
 
-Technical design and refined directory layout for `yt` v2. Prioritizes explicit dataflow, minimal indirection, and zero external dependencies beyond Python stdlib and `yt-dlp`.
+How the code is laid out and why. Behavior is in [SPEC.md](./SPEC.md).
 
----
+## 1. Flow
 
-## 1. Refined Repository Tree
-
-Consolidating the split `yt/` + `yt-scheduler/` prototype into a clean root package:
-
-```text
-yt-thing/
-├── AGENTS.md               # Agent rules and doc map
-├── README.md               # User overview, quickstart, cheatsheet
-├── SPEC.md                 # Authoritative behavioral specification
-├── ARCHITECTURE.md         # This file: tree, models, pipeline, boundaries
-├── PLAN.md                 # Refactor plan, test matrix, deferred scope
-├── pyproject.toml          # PEP 621 package metadata, yt CLI entry point, pytest config
-├── yt.py                   # Thin executable entry point (calls ytlib.cli.main)
-├── build.py                # Bundles ytlib/ into single standalone executable dist/yt.py
-├── ytlib/
-│   ├── __init__.py
-│   ├── constants.py        # All defaults, paths, symbols, format strings, messages
-│   ├── models.py           # Pure dataclasses: Config, Bookmark, Entry, Pick, Slot, DayPlan
-│   ├── timeutil.py         # Duration, clock, date, weekday, effective_day helpers
-│   ├── fsutil.py           # Atomic write (temp + os.replace) with .bak rotation
-│   ├── urls.py             # YouTube URL parsing, validation, canonical formatting
-│   ├── parser.py           # Unified config.md & yt-bookmarks.md parser + normalizer/writer
-│   ├── state.py            # state.json load/save/migrate + undo history
-│   ├── sources/
-│   │   ├── __init__.py
-│   │   ├── base.py         # Source protocol (playlist, video)
-│   │   ├── ytdlp.py        # yt-dlp Python API / CLI fallback + flat extraction
-│   │   └── fake.py         # Deterministic JSON fixture source for offline tests
-│   ├── library.py          # Cache freshness, offline fallback, candidate resolution
-│   ├── scheduler.py        # Explicit 4-stage pipeline (filter -> budget -> allocate -> order)
-│   ├── log.py              # Reverse-chronological markdown watchlog reader/writer/sync
-│   ├── actions.py          # Shared state mutations (done, skip, more, easy, undo, complete)
-│   ├── ui.py               # Terminal rendering, progress bars, plain-English explanations
-│   ├── commands.py         # All CLI commands (run, check, why, status, add, set, config, ...)
-│   └── cli.py              # Flag parsing, Context wiring, tick sync, prompt loop
-├── android/                # Native Android APK wrapper (Jetpack Compose + Chaquopy)
-│   ├── build.gradle        # AGP 8.4.2, Kotlin 1.9.24, Chaquopy 17.2.0
-│   ├── settings.gradle
-│   └── app/
-│       ├── build.gradle    # Pulls ../../ytlib via chaquopy.sourceSets (no duplicate ytlib)
-│       └── src/main/
-│           ├── AndroidManifest.xml
-│           ├── java/com/ytthing/app/MainActivity.kt  # Compose UI + ACTION_SEND share receiver
-│           └── python/app_bridge.py                  # Thread-safe JSON bridge to ytlib
-└── tests/
-    ├── fixtures/
-    │   ├── fake.json
-    │   └── fake_fail.json
-    ├── test_parser.py      # Unified syntax, loud errors, URL normalization
-    ├── test_scheduler.py   # Interaction tests: due+caps, chunks+shuffle, rotation, regen
-    ├── test_flow.py        # End-to-end CLI, watchlog sync, undo, offline fallback
-    └── test_cli_qol.py     # CLI QOL commands, pasted-link onboarding, standalone bundle
+```
+argv -> cli.main
+  -> cli.build: load config.toml, playlists.toml, state.json, source
+  -> actions.sync_ticks: read checked lines from the watchlog
+  -> commands.dispatch: run one command
+  -> scheduler.ensure_today: generate today's picks if needed
+  -> actions: done / skip / more / easy / undo mutate state
+  -> cli.Ctx.commit: write watchlog, playlists.toml (archive, titles), state.json
+  -> ui.list_lines: print
 ```
 
-### Why This Structure Replaces v1
-The v1 prototype scattered 37 files across `core/`, `addons/` (14 micro-files), `picks/`, `formats/`, and `commands/`, wired via dynamic `@stage` / `@hook` / `@token` decorators with numeric priorities. That caused:
-- **Blind feature interactions**: `due`, `caps`, `chunks`, `rotation`, `warmup`, `easy`, and `regen` could not see or respect each other's invariants.
-- **Hidden load-order dependencies**: Switching off or editing one add-on silently broke assumptions in another.
+Every command runs against one in-memory `Ctx`. Nothing writes until `commit`, and `--dry` turns every write into a no-op.
 
-In v2, `scheduler.py` is one readable module (~200 lines) with explicit function calls and shared state invariants.
+## 2. Modules
 
----
+| Module | Responsibility |
+| :--- | :--- |
+| `cli.py` | Flags, building `Ctx`, the `done>` prompt, exit codes |
+| `commands.py` | One function per command, plus onboarding for new playlists |
+| `constants.py` | Paths and file names, config defaults and help text, tuning values, symbols, messages |
+| `config.py` | `config.toml`: load, coerce and validate values, write |
+| `playlists.py` | `playlists.toml`: load, validate, build `Bookmark`s, dump, parse schedule words |
+| `fileformats.py` | TOML read (`tomllib`) and the flat TOML writer |
+| `models.py` | Dataclasses: `Config`, `Bookmark`, `Entry`, `Pick`, `Slot`, `DayPlan` |
+| `urls.py` | Parse and canonicalize YouTube links; play-all and chunk URLs |
+| `timeutil.py` | Durations, clock times, dates, weekdays, logical day |
+| `fsutil.py` | Data-folder resolution, `Paths`, atomic writes |
+| `state.py` | `state.json`: load with backup fallback, save, history, skipped-today |
+| `library.py` | Playlist cache, refresh, offline fallback, candidate lists, progress |
+| `scheduler.py` | Daily plan: filter, slots, tiers, allocation, chunking, ordering, footer data |
+| `actions.py` | State changes shared by commands and tick sync: done, skip, promote, undo, archive |
+| `log.py` | Watchlog writer, cleanup, and tick reader (markers only) |
+| `ui.py` | Terminal output: bars, lines, footer, schedule descriptions |
+| `sources/` | `yt-dlp` adapter and `FakeSource` for tests |
 
-## 2. Core Data Flow
+## 3. Data models
 
-```text
-config.md + yt-bookmarks.md ──▶ parser.py (loud warnings) ──▶ Config + [Bookmark]
-                                                                      │
-watchlog.md ──▶ log.py (read_ticks) ──▶ actions.sync_ticks ──▶ State ◀┘
-                                                                 │
-                                                                 ▼
-sources/ (ytdlp | fake) ──▶ library.py (24h cache) ──▶ scheduler.py (4 stages)
-                                                                 │
-                                                                 ▼
-                                                     DayPlan ([Pick])
-                                                       ├──▶ ui.py (terminal + links)
-                                                       ├──▶ log.py (atomic write)
-                                                       └──▶ state.py (atomic save + .bak)
-```
+- `Config`: typed settings. `daily_budget` is in seconds.
+- `Bookmark`: one playlist or video with its resolved schedule (`mode`, `daily`, `target`, `due`, `days`, `from_n`, `reverse`, `pause`, `on_complete`). `line_no` is the index into the `[[playlist]]` list, so edits can write back to the right entry.
+- `Entry`: a candidate video (`id`, `title`, `dur`).
+- `Pick`: a planned item. `start` and `end` describe a chunk. `key` is the playlist id.
+- `Slot`: one playlist's allocation for the day, with its count cap, time target, and tier.
+- `DayPlan`: the day's picks, celebrations, and held-back reasons.
 
----
+## 4. Storage
 
-## 3. Module Responsibilities & Contracts
+- Config and playlists are TOML, read with `tomllib` and written by `fileformats.dumps`. Writes lose comments, so the starter template documents the format.
+- `state.json` schema 2. Keys: `watched`, `resume`, `chunks`, `cache`, `snooze`, `last_served`, `last_served_area`, `last_picked`, `started`, `finished`, `applied`, `known_bookmarks`, `history`, `skipped`, `today`.
+- Watchlog markers link each generated line to a video and range. This replaces matching on titles.
 
-### `constants.py`
-Single source of truth for:
-- Path labels (`YT_VOID`, `/storage/emulated/0/Download/space/void`, `~/void`, `control/yt`, `records/{year}/{year}-yt-watchlog.md`).
-- Internal fixed tuning constants (`MIN_RATIO = 0.70`, `MAX_RATIO = 1.30`, `DEFAULT_CHUNK = 1800`, `CHUNK_MIN = 600`, `EASY_MAX = 900`, `MAX_LINK_IDS = 25`, `TICK_WINDOW_DAYS = 30`, `HISTORY_MAX = 10`).
-- Symbols, log templates, error/info messages.
+## 5. Source boundary
 
-### `parser.py`
-- **Config**: Reads `config.md` (`key: value`), validates types, warns with line number on unknown keys or unparseable values.
-- **Bookmarks**: Tracks heading stack for area inheritance (`line > sub-heading > heading > config > defaults`).
-  - Parses both `key: value` under headings and inline tokens after links (`key value`, `key: value`, `N/day`, bare `N`, durations, flags).
-  - Unrecognized tokens produce `BookmarkWarning(line_no, message)`.
-  - `render_bookmarks()` rewrites only lines whose title/URL normalized or that were archived to `## Done`, keeping comments and tokens intact.
+`sources` exposes `playlist(id)` and `video(id)`, each returning `title`, `entries` (`id`, `title`, `dur`), and `skipped`. `yt-dlp` is the only real implementation. `FakeSource` reads `tests/fixtures/*.json` and is selected with `--source fake` or `YT_FAKE_SOURCE`.
 
-### `scheduler.py` (Single Cohesive Pipeline)
-Explicitly passes `ScheduleContext(day, config, state, lib, rng)` through four deterministic functions:
-1. `filter_active(bookmarks, ctx) -> list[Bookmark]`
-2. `build_slots(active, ctx) -> list[Slot]` — resolves `(count_cap, time_target, priority_tier, behind_need)` using one unified pacing rule.
-3. `allocate(slots, ctx, remaining_videos, remaining_budget) -> list[Pick]` — 2-pass round-robin allocation calling `pick_candidate` (`ordered` head or `shuffle` resume-first) and `shape_pick` (automatic chunking + anti-crumb).
-4. `order_picks(picks) -> list[Pick]` — groups by playlist priority, hoisting the group with the shortest first pick to index `0` (warm-up).
+## 6. Android
 
-Both daily generation and `regen` call the exact same `schedule_day(..., existing_picks)` function, so `regen` automatically subtracts already `done` and `skipped` picks from `daily_videos`, `daily_budget`, and per-slot counts/time!
+`android/` is a Compose front end. `android/app/src/main/python/app_bridge.py` wraps `ytlib` and exposes JSON calls. The build pulls `ytlib/` from the repo root through Chaquopy `sourceSets`, so there is one copy of the engine. The bridge is currently broken against the TOML engine: it imports the deleted `ytlib.parser`, constructs `fsutil.Paths(..., flat=True)` with `paths.control` / `paths.bookmarks`, and points at `YT_VOID`. It needs a rewrite onto `config.toml` / `playlists.toml`, the current `Paths(data_dir)` API, and `--data-dir` resolution before the APK works again.
 
-### `actions.py`
-Shared transactional mutations used by both CLI commands and watchlog tick sync:
-- `apply_done(ctx, pick)` -> updates `watched` / `resume` / `chunks` / `applied`, checks playlist completion (`keep` / `archive` / `loop`), pushes undo snapshot.
-- `apply_skip(ctx, index)` -> marks skipped for today, records `skipped_ids`, optionally promotes 1 fitting pick from a held-back same-area slot.
-- `apply_more(ctx, bm, n)` / `apply_easy(ctx)` -> calls `scheduler.shape_pick` directly so manual additions honor `resume`, `taken_ids`, and chunking.
-- `undo(ctx)` -> pops from `state.history` (max 10) and restores exact pre-mutation state.
+## 7. Known gaps
 
----
+- The Android bridge and Compose UI strings still need the TOML / `--data-dir` migration (see §6).
+- Naming cleanup is done for the cryptic locals (`dl`, `wd`, `wk`/`dy`, `fn`, `hb`, `pa`). Per AGENTS.md rule 6, `bm`, `vid`, `ctx`, `dur`, and `pct` are kept where their scope makes them clear.
+- `state.json` is schema 2. Its keys already describe their values, so the planned schema 3 rename is optional and has no user-facing driver; do it only if a concrete rename is agreed, with a one-time conversion.
+- `undo` does not survive a `regen` (indices are rebuilt), and undoing `more`/`easy` does not roll back rotation timestamps.
+- `check` constructs the network source before validating files, so a missing `yt-dlp` can influence its exit code.
 
-## 4. `state.json` Schema (v2, backwards-compatible with v1)
+Performance notes (measured 2027-01-02 on a synthetic 60-playlist × 400-video cache, 1.8 MB `state.json`; see PLAN):
 
-```json
-{
-  "schema": 2,
-  "watched": { "VIDEO_ID": "2026-12-15" },
-  "resume": { "VIDEO_ID": 1800 },
-  "chunks": { "VIDEO_ID": 1 },
-  "cache": {
-    "PLAYLIST_ID": {
-      "fetched": "2026-12-15T08:00:00",
-      "title": "Guitar course",
-      "skipped": 0,
-      "entries": [{ "id": "...", "t": "...", "d": 720 }]
-    }
-  },
-  "snooze": { "PLAYLIST_ID": "2026-12-20" },
-  "last_served": { "PLAYLIST_ID": "2026-12-15" },
-  "last_served_area": { "Guitar": "2026-12-15" },
-  "started": { "PLAYLIST_ID": "2026-12-10" },
-  "finished": { "PLAYLIST_ID": "2026-12-15" },
-  "applied": { "VIDEO_ID@0": "2026-12-15" },
-  "skipped": { "date": "2026-12-15", "ids": [] },
-  "today": { "date": "2026-12-15", "items": [], "celebrations": [] },
-  "history": []
-}
-```
-- Unknown keys are preserved across versions.
-- `applied` entries older than 60 days are pruned on save.
-- `entries` with `d == -1` mark unavailable/private videos hidden from candidate selection.
-
----
-
-## 5. External Boundaries
-
-### `yt-dlp` (`sources/ytdlp.py`)
-- Prefers importing `yt_dlp` Python API; falls back to `yt-dlp` subprocess if not importable.
-- Playlist fetch uses flat extraction (`extract_flat="in_playlist"` / `--flat-playlist --dump-single-json`) to get `(id, title, duration)` in one network call.
-- Private/deleted/live entries (`[Private video]`, `[Deleted video]`, `is_live`, `needs_auth`) are filtered and counted in `skipped`.
-- Missing durations (`0` / `None`) are resolved lazily via single-video extraction only when that entry is reached.
-
-### Platform & Launchers
-- **Android (Termux)**: Requires Termux + Termux:Widget (same F-Droid signature), `termux-setup-storage`, `python`, `yt-dlp`. Opens links via `termux-open-url` (fallback `am start`).
-- **Linux**: Opens links via `xdg-open` (fallback `webbrowser.open`).
+- Warm first-run generation is dominated by `state.json` JSON load/dump (read twice per run: load, then the atomic-save compare) and interpreter startup. Cold runs are dominated by sequential network fetches (one call per stale playlist, with `FETCH_PAUSE` between them), which are unchanged: SPEC §9's consecutive-error cutoff assumes sequential fetching.
+- Completed cuts, all behavior-preserving: the `yt_dlp` import is deferred until the first fetch (availability is checked with `find_spec`/binary lookup at construction); `build_slots` computes each playlist's candidates and due pace once and reuses them (`make_slot(cands=...)`, `Slot._pace`); ordered picks use `Library.first_candidate` instead of building the full candidate list; the previous-year watchlog is not opened when no date in it can fall inside the 30-day tick window (`log.read_ticks`); area progress is computed once per area in `ui.list_lines`.
+- Entry-list memoization was tried and reverted: retaining every `Entry` for the run cost more in GC pressure than it saved in constructions (warm in-process 63→81 ms/run at benchmark scale, versus 54 ms/run for the cuts above).

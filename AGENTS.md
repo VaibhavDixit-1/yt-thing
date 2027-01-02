@@ -1,31 +1,33 @@
 # AGENTS.md
 
-Daily YouTube scheduler (called `yt-thing`) for Linux (CLI / `yt.py` script), and Android (native Jetpack Compose APK via Chaquopy). Reduces decision fatigue by turning tracked playlists into a small, backlog-free daily watch list.
+`yt-thing`: a daily YouTube watch-list generator. Python CLI (`yt.py`, `ytlib/`) with an Android front end in `android/`.
 
-## Documentation Map
+## Docs
 
-| File                                 | Purpose                                                                | Authority           |
-| :----------------------------------- | :--------------------------------------------------------------------- | :------------------ |
-| [README.md](./README.md)             | Overview, quickstart, syntax cheatsheet, commands                      | Summary             |
-| [SPEC.md](./SPEC.md)                 | Exact behavior, syntax, scheduling rules, URLs, CLI, edge cases        | **Source of truth** |
-| [ARCHITECTURE.md](./ARCHITECTURE.md) | Refined module tree, data models, pipeline, storage, `yt-dlp` boundary | Technical design    |
-| [PLAN.md](./PLAN.md)                 | Refactor & implementation phases, test plan, deferred ideas            | Execution roadmap   |
+| File | Purpose | Authority |
+| :--- | :--- | :--- |
+| [SPEC.md](./SPEC.md) | What `yt` does: files, settings, scheduling, commands, exit codes | **Source of truth** |
+| [ARCHITECTURE.md](./ARCHITECTURE.md) | Modules, data models, storage, boundaries | Technical design |
+| [README.md](./README.md) | User guide: quickstart, adding playlists, commands | Summary |
+| [PLAN.md](./PLAN.md) | Goal, user needs, status, next steps | Roadmap |
+| [CHANGELOG.md](./CHANGELOG.md) | What changed, for users | History |
 
-## Working Rules
+Keep documentation in these five root files. Do not add scratch notes or subdirectory docs.
 
-1. **Behavior first**: `SPEC.md` is the source of truth for what `yt` does. Do not invent undocumented flags, settings, or syntax.
-2. **Low-friction bias**: Every change must make starting easier or behavior more predictable. Reject hidden knobs, silent fallbacks on invalid user input, and dual-syntax quirks.
-3. **Explicit feature interactions**: Never reintroduce an invisible hook/stage-priority plugin bag where features cannot see each other. All scheduling, chunking, budget caps, `due` boosts, `skip`, `more`, `easy`, and `regen` must share the single pipeline and invariants defined in `SPEC.md` and `ARCHITECTURE.md`.
-4. **Loud config/bookmark validation**: Invalid tokens, bad dates, or malformed settings must always emit a clear line-numbered warning (and fail `yt check` cleanly) rather than being silently ignored.
-5. **Offline-first testing**: All automated tests run against fixture data (`FakeSource`, `--dry`, `--date`) with zero network calls. Run the test suite after every change.
-6. **Atomic state & vault safety**: Never corrupt `yt-bookmarks.md`, `state.json`, or the watchlog. Always write via temp file + atomic rename, keep `.bak` backups on state/bookmark rewrites, and preserve hand-written log notes.
-7. **Single source of truth for docs**: Keep documentation in these five root `.md` files only. Do not create duplicate notes, scratch `.md` files, or subdirectory docs.
-8. **Single `ytlib` core**: `android/app/build.gradle` pulls `ytlib/` directly from the repo root via Chaquopy `sourceSets`. Never copy `ytlib/` into `android/app/src/main/python/`.
+## Rules
 
-## Android App (`android/`)
+1. **SPEC first.** Change behavior only with a matching SPEC change in the same commit. Do not add flags, settings, or syntax that SPEC does not list.
+2. **Fail loudly on input.** Bad values, unknown keys, and unparseable links produce a warning that names the file and entry. Never silently ignore them.
+3. **One pipeline.** Scheduling, chunking, caps, due pacing, skip, more, easy, and regen share `scheduler.py` and `actions.py`. No hooks that bypass them.
+4. **Offline tests.** Every automated test uses `FakeSource` and fixtures, with `--date` and `--dry` where needed. No network calls in tests.
+5. **Safe writes.** Write through `fsutil.atomic_write`. Never touch hand-written lines in the watchlog. Keep `.bak` files.
+6. **Short names are fine; unclear ones are not.** `bm`, `vid`, `ctx` are acceptable where they read clearly. Prefer a name that says what the value is over one that says how it is shaped in code.
+7. **Run the tests after each change:** `python3 -m unittest discover -s tests`.
+8. **Android shares the engine.** `android/app/build.gradle` reads `ytlib/` from the repo root through Chaquopy. Do not copy `ytlib/` into `android/`.
 
-- **Stack**: AGP 8.4.2, Kotlin 1.9.24, Compose BOM `2024.06.00`, Chaquopy 17.2.0 (Python 3.14, `yt-dlp`, `certifi`, `arm64-v8a` + `x86_64` only).
-- **Bridge**: `android/app/src/main/python/app_bridge.py` wraps `ytlib` with a thread-safe JSON API (`_LOCK`), `filesDir` storage, `certifi` SSL, and an in-app `yt-dlp` PyPI wheel updater.
-- **UI**: `android/app/src/main/java/com/ytthing/app/MainActivity.kt` (single-file Compose UI; only `material-icons-core` is included).
-- **Offline bridge check**: `PYTHONPATH=.:android/app/src/main/python python3 -c "..."` with `sources.get_source` mocked.
-- **APK build**: Run `cd android && JAVA_HOME=/usr/lib/jvm/java-17-openjdk ANDROID_HOME="$HOME/Android/Sdk" ./gradlew assembleDebug --no-daemon --console=plain` (output: `android/app/build/outputs/apk/debug/app-debug.apk`).
+## Android (`android/`)
+
+- Stack: AGP 8.4.2, Kotlin 1.9.24, Compose BOM 2024.06.00, Chaquopy 17.2.0 (Python 3.14).
+- Bridge: `android/app/src/main/python/app_bridge.py`. Currently targets the pre-TOML files and must be updated.
+- UI: `android/app/src/main/java/com/ytthing/app/MainActivity.kt`.
+- Build: `cd android && JAVA_HOME=/usr/lib/jvm/java-17-openjdk ANDROID_HOME="$HOME/Android/Sdk" ./gradlew assembleDebug --no-daemon --console=plain`.

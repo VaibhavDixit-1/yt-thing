@@ -15,7 +15,6 @@ class Config:
     on_complete: str = "keep"
     auto_open: bool = False
     prompt: bool = True
-    raw: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -25,12 +24,9 @@ class Bookmark:
     title: str
     area: str
     tag: str
-    line_no: int                       # 0-based line index in yt-bookmarks.md
-    prefix: str                        # leading "- " / indentation
+    line_no: int                       # index into playlists.toml's [[playlist]] list
     canon: str
-    orig_url: str
-    tokens_raw: str                    # raw tokens without comment
-    comment: str                       # trailing // or <!-- ... --> comment
+    tokens_raw: str                    # schedule summary, used to detect edits
     mode: str = "ordered"
     daily: Optional[int] = None        # explicit count cap (None if unset)
     target: Optional[int] = None       # explicit time target in seconds (None if unset)

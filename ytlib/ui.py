@@ -95,10 +95,15 @@ class UI:
             if ctx.config.daily_videos > 0
             else f"{len(live)} videos"
         )
-        hb_count = len(ctx.today.held_back)
+        held = ctx.today.held_back
         footer_parts = [budget_str, vid_str]
-        if hb_count:
-            footer_parts.append(f"{hb_count} held back")
+        if held:
+            reasons: list[str] = []
+            for h in held:
+                reason = h.get("reason") or "held back"
+                if reason not in reasons:
+                    reasons.append(reason)
+            footer_parts.append(f"{len(held)} held back ({', '.join(reasons)})")
         out.append(self.dim(", ".join(footer_parts)))
 
         areas: List[str] = []
@@ -106,11 +111,11 @@ class UI:
             if p.area not in areas:
                 areas.append(p.area)
         if areas:
-            bars = "   ".join(
-                f"{a} {self.bar(self.area_progress(ctx, a))} {self.pct(self.area_progress(ctx, a))}%"
-                for a in areas
-            )
-            out.append(self.dim(bars))
+            bar_parts = []
+            for a in areas:
+                frac = self.area_progress(ctx, a)
+                bar_parts.append(f"{a} {self.bar(frac)} {self.pct(frac)}%")
+            out.append(self.dim("   ".join(bar_parts)))
 
         for i, p in enumerate(items, 1):
             if p.is_chunk and not p.done and not p.skipped:
@@ -128,12 +133,12 @@ class UI:
             if bm.due < ctx.day:
                 parts.append(f"overdue ({bm.due.isoformat()})")
             else:
-                dl, _, need, _ = scheduler.due_pace(bm, ctx)
-                rem = ctx.lib.remaining_sec(bm)
-                if rem > 0:
-                    parts.append(f"due {bm.due.isoformat()} (needs ~{T.fmt_dur(need)}/day, {dl}d left)")
+                days_left, _, need, _ = scheduler.due_pace(bm, ctx)
+                remaining = ctx.lib.remaining_sec(bm)
+                if remaining > 0:
+                    parts.append(f"due {bm.due.isoformat()} (needs ~{T.fmt_dur(need)}/day, {days_left}d left)")
                 else:
-                    parts.append(f"due {bm.due.isoformat()} ({dl}d left)")
+                    parts.append(f"due {bm.due.isoformat()} ({days_left}d left)")
         elif bm.target is not None and bm.daily is not None:
             parts.append(f"up to {bm.daily}/day & ~{T.fmt_dur(bm.target)}")
         elif bm.target is not None:

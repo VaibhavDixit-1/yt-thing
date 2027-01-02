@@ -1,111 +1,82 @@
 # yt-thing
 
-A zero-friction daily YouTube scheduler for Linux, Termux, and Android (APK).
-Instead of staring at dozens of playlists and burning out choosing what to watch, yt-thing gives you today's exact next videos—chunked if long, paced by deadlines if urgent, logged as markdown checkboxes, and linked into a single play-all URL.
-
-## Design Principles
-
-- **Minimal user surface**: Paste YouTube links under headings. Optionally add a simple pace (`2/day`, `30m`, or `due 2027-01-15`), `shuffle`, or `days mon,wed`. Everything else (chunking long videos, fair rotation, warm-up ordering, backlog cleanup, URL cleanup) happens automatically.
-- **One forgiving syntax**: Both `due 2027-01-15` and `due: 2027-01-15` work. Anything unrecognized warns loudly with a line number—never silent failure.
-- **No backlog guilt**: Unchecked items from yesterday disappear automatically on the next day. Ordered playlists simply serve the next unwatched video again.
-- **Works offline**: Caches playlist metadata locally; runs cleanly without network.
+A daily YouTube watch list from your playlists. You paste links once. Each day `yt` shows what to watch: paced to your budget, split if a video is long, ordered so the day starts quick, and with deadlines already accounted for. You don't choose anything.
 
 ## Quickstart
 
-Requirements: Python 3.10+ and `yt-dlp` (`pip install yt-dlp`).
+Needs Python 3.11+ and `yt-dlp` (`pip install yt-dlp`).
 
 ```bash
-python3 yt.py init        # creates config.md and yt-bookmarks.md with starter examples
-# Paste YouTube playlist or video URLs into yt-bookmarks.md
-python3 yt.py check       # offline check: validates syntax and explains your schedule
-python3 yt.py doctor      # checks yt-dlp, void path, and write permissions
-python3 yt.py refresh     # fetches playlist metadata
-python3 yt.py             # generates today's list and opens the interactive prompt
+python3 yt.py init        # writes config.toml and playlists.toml into your data folder
+# add playlists to playlists.toml, or: python3 yt.py add URL Guitar 2/day
+python3 yt.py check       # validates files and explains each schedule
+python3 yt.py doctor      # checks yt-dlp, the data folder, and write access
+python3 yt.py             # today's list and the done> prompt
 ```
 
-## Bookmarks Syntax (`yt-bookmarks.md`)
+The data folder is `--data-dir PATH`, or `YT_DATA_DIR`, or the Android download folder when it exists, otherwise `~/void`. Details in [SPEC.md](./SPEC.md#2-files).
 
-Headings define **areas** (sub-headings inherit parent area settings). Settings before the first link apply to the area; tokens after a link override that line.
+## Adding playlists
 
-```markdown
-## Guitar
-daily: 2
-
-- [Beginner course](https://www.youtube.com/playlist?list=PLxxxxxxxxxxxx)
-- [Theory bits](https://www.youtube.com/playlist?list=PLyyyyyyyyyyyy) shuffle 15m due 2027-01-15
-
-## College
-target: 45m
-days: mon,wed,fri
-
-- https://www.youtube.com/playlist?list=PLzzzzzzzzzzzz reverse
+```bash
+yt add https://www.youtube.com/playlist?list=PLxxxx Guitar 2/day
+yt add https://youtu.be/abcdefghijk            # a single video
+yt set Guitar 30m shuffle
+yt set Guitar due 2027-01-15
 ```
 
-Common line modifiers (any order, `key: value` or `key value`):
-- `ordered` (default) | `shuffle`
-- `2` or `2/day` (videos per day) | `30m` or `1h` (time target per day)
-- `due 2027-01-15` or `by 2027-01-15` (auto-paces to finish on time)
-- `days mon,wed,fri` (only active on these weekdays)
-- `from 4` (start at video #4; #1–#3 count as watched)
-- `reverse` (flip newest-first playlists) | `pause` (skip for now)
-- `keep` (default) | `archive` | `loop` (what happens on completion)
+Or edit `playlists.toml` directly:
 
-## Global Config (`config.md`)
+```toml
+[area.Guitar]
+daily = 2
+target_minutes = 30
 
-Only the essentials live in `config.md`:
-
-```text
-daily_videos: 6
-daily_budget: 90m
-day_start: 04:00
-rest_day:
-refresh_hours: 24
-on_complete: keep
-auto_open: off
-prompt: on
+[[playlist]]
+url = "https://www.youtube.com/playlist?list=PLxxxx"
+area = "Guitar"
+due = 2027-01-15
 ```
+
+Schedule words: `2/day`, `30m`, `1h`, `due DATE`, `days mon,wed`, `from 4`, `shuffle`, `reverse`, `pause`, `archive`, `loop`. Full list in [SPEC.md §5](./SPEC.md#5-schedule-words).
+
+## Daily use
+
+- `yt` shows today's list with a progress bar, the time and video totals, a play-all link, and a per-area bar.
+- At `done>`: `1 3` marks items 1 and 3 watched. `+ NAME` adds one more pick from a playlist. `s 2` skips item 2 for today. `undo` reverses the last action. `q` quits.
+- Everything is also in the Markdown watchlog, `YYYY-yt-watchlog.md`, as checkboxes. Ticking a box in any editor counts when `yt` next runs.
+- Long videos are split into parts with time ranges. Each part has its own checkbox.
 
 ## Commands
 
-| Command | Purpose |
+| Command | What it does |
 | :--- | :--- |
-| `yt` (no args) | Generate or show today's list, bars, play-all link, and `done>` prompt |
-| `done 1 3` / `done all` / `done first N` | Mark items watched (at `done>` prompt, bare `1 3` works too) |
-| `skip N` | Skip item `N` for today (returns tomorrow) |
-| `undo` | Reverse last `done`, `skip`, `more`, or `easy` (up to 10 steps) |
-| `more NAME [N]` | Add `N` extra picks (default 1) from playlist or area (`+ NAME` at prompt) |
-| `easy` | Add one short (≤15m) unwatched video |
-| `snooze NAME DAYS` | Hide a playlist for `N` days |
-| `add [URL] [area] [schedule...]` | Add a playlist/video (prompts interactively if args omitted) |
-| `set NAME [tokens...]` | Update scheduling options on an existing playlist (`edit` alias) |
-| `pause NAME` / `unpause NAME` | Pause or resume a playlist from the CLI |
-| `rm NAME` | Remove a playlist/video from `yt-bookmarks.md` (`remove` alias) |
-| `config [KEY [VALUE]]` | View or update global settings in `config.md` |
-| `watched URL` | Mark any video watched outside today's plan |
-| `reset NAME` | Mark a playlist unwatched again |
-| `check` | Validate config/bookmarks offline and explain each playlist in plain English |
-| `why` | Explain what each playlist did today and why |
-| `status` | Progress bars, time left, ETA, due/behind flags, snoozes |
-| `list` / `link` / `open` / `go` | Redraw list / print link / open link / generate + open |
-| `regen` / `refresh` | Rebuild remaining unchecked picks / refetch playlists now |
-| `init` / `doctor` / `install` / `help` | Setup files / diagnostics / Termux & Linux shortcuts / command list |
+| `yt` | Today's list (generates it on first run of the day) |
+| `done 1 3` / `done all` / `done first N` | Mark watched |
+| `skip N` | Skip item N for today; a same-area playlist may fill the slot |
+| `more NAME [N]` | Add N picks from a playlist or area |
+| `easy` | Add one video of 15 minutes or less |
+| `undo` | Reverse the last done, skip, more, or easy |
+| `regen` | Rebuild today's unchecked picks |
+| `add`, `set`, `pause`, `unpause`, `rm` | Manage playlists |
+| `snooze NAME DAYS` | Hide a playlist for a while |
+| `watched URL` / `reset NAME` | Mark a video or a playlist watched or unwatched |
+| `status` | Progress, time left, ETA, due dates |
+| `why` | Why each playlist did or didn't appear today |
+| `check` | Validate files and explain schedules |
+| `config [KEY [VALUE]]` | View or change settings |
+| `init`, `doctor`, `install`, `refresh`, `help` | Setup and maintenance |
 
-Global flags: `--dry`, `--date YYYY-MM-DD`, `--void PATH`, `--no-prompt`, `--source NAME`, `-v`, `-h`/`--help`.
+Flags: `--dry`, `--date YYYY-MM-DD`, `--data-dir PATH`, `--seed N`, `--no-prompt`, `-v` (`--source fake` is for the offline tests). Full reference in [SPEC.md §8](./SPEC.md#8-commands).
 
-## Running & Building
+## Settings
 
-- **From source**: `python3 yt.py` (or `python3 yt.py install` to link `~/.local/bin/yt` or Termux shortcuts to this repo).
-- **Editable / package install**: `pip install -e .` (exposes the `yt` command via `pyproject.toml`).
-- **Single-file bundle**: `python3 build.py` compiles `ytlib/` into a single self-contained executable `dist/yt.py` (~38 KB) that you can copy anywhere (e.g. to `void/control/yt/yt.py` on Android/Termux) and run with `python3 yt.py` or `python3 yt.py install`.
+`yt config` shows all settings. The main ones: `daily_videos` (6), `daily_minutes` (90), `day_start` (04:00), `rest_day` (none), `on_complete` (keep). Details in [SPEC.md §3](./SPEC.md#3-configtoml).
 
-## Android App (`android/`)
+## Build a single file
 
-`android/` is a Jetpack Compose + Chaquopy Android wrapper that reuses the same `ytlib/` scheduling engine directly from the repo root.
+`python3 build.py` writes `dist/yt.py`, a self-contained script you can copy to a phone or another machine.
 
-- **Today**: Daily scheduled video queue, **Play All**, **Watch** (opens YouTube), **Done**, **Skip**, **+ Easy**, **Undo**, and **Rebuild**.
-- **Playlists**: Add via URL or Share directly from the YouTube app (`ACTION_SEND`), set daily pace (`1/day`, `Videos/day`, `Minutes/day`), **Due Date** picker, shuffle, reverse, pause/resume, and `+1 Today`.
-- **Settings**: Daily video/minute caps, rest day, and in-app **Update YouTube fetcher** (`yt-dlp` PyPI wheel updater without rebuilding the APK).
-- **Build APK**: GitHub Actions (`.github/workflows/build.yml`) builds `yt-thing-debug-apk` on push to `main`, or build locally with:
-  ```bash
-  cd android && ./gradlew assembleDebug --no-daemon --console=plain
-  ```
+## Android
+
+The Android app in `android/` is a separate front end over the same engine. It is not up to date with the file format changes yet, so do not rely on it until the bridge is updated.

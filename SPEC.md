@@ -1,237 +1,192 @@
-# Behavioral Specification (`SPEC.md`)
+# SPEC
 
-Authoritative specification for `yt-thing` / `yt.py`. Everything not listed here is either an internal default in `constants.py` or explicitly out of scope in [PLAN.md](./PLAN.md).
+Source of truth for what `yt` does. If code and this file disagree, fix one of them in the same change.
 
----
+## 1. Goal
 
-## 1. Design Compromises & Automation
+Show today's watch list from your playlists, already paced, without you choosing anything. Nothing builds up as guilt: unchecked items from yesterday are dropped, and each day is computed fresh from what is still unwatched.
 
-To keep `yt-thing` predictable and low-friction:
-1. **Compromised (removed from user surface)**:
-   - Manual tuning knobs (`min`, `max`, `chunk`, `chunk_min`, `boost_cap`, `easy_max`, `max_link_ids`, `bars`, `area_tags`, `celebrate`, `features`, `log_format`, `source`) are internal constants, not user config keys.
-   - `embed` chunk links (`youtube.com/embed/...`) are removed; all chunk links use `?t=START` on `youtu.be`.
-   - The `features` add-on matrix is removed; features live in one unified pipeline so they always respect one another.
-2. **Automated (runs invisibly)**:
-   - Long-video chunking & resume continuation.
-   - Deadline pacing (`due`) & priority ordering.
-   - Fair rotation across playlists & areas + warm-up lead ordering.
-   - URL normalization, missing title backfill, tick sync from the watchlog, and old unchecked todo cleanup.
-3. **Strict Rule**: Unknown tokens or invalid values in `config.md` or `yt-bookmarks.md` **never fail silently**—they emit a line-numbered warning on every run and surface clearly in `yt check`.
+## 2. Files
 
----
+All files live in one data folder. Resolution order: `--data-dir PATH`, `YT_DATA_DIR`, the Android folder (`/storage/emulated/0/Download/space/void`) if it exists, otherwise `~/void`.
 
-## 2. Paths & Day Boundary
+| File | Written by | Purpose |
+| :--- | :--- | :--- |
+| `config.toml` | `init`, `config` | Global settings |
+| `playlists.toml` | `init`, `add`, `set`, `pause`, `unpause`, `rm`, and automatic title and archive updates | Tracked playlists and per-area defaults |
+| `state.json` | every run | Watched, resume, cache, and history. Backup: `state.json.bak` |
+| `playlists.toml.bak` | every change to `playlists.toml` | Previous version |
+| `YYYY-yt-watchlog.md` | every run | Markdown checklist for the day. Hand-written lines are kept |
 
-- **Void root resolution** (first match wins): `--void PATH` flag -> `YT_VOID` env var -> `/storage/emulated/0/Download/space/void` (if exists) -> `~/void`.
-- **Control files** (`<void>/control/yt/`): `config.md`, `yt-bookmarks.md`, `state.json` (plus `.bak` backups).
-- **Watchlog** (`<void>/records/<YYYY>/<YYYY>-yt-watchlog.md`): year follows the effective day.
-- **Day boundary**: A logical day begins at `day_start` (default `04:00`). Running at `01:30` counts as the previous calendar day.
+All writes go to a temp file and then an atomic rename. Corrupt `state.json` falls back to the backup. A TOML syntax error stops the run with the file name and line, and exit code 2.
 
----
-
-## 3. Configuration (`config.md`)
-
-`key: value` lines (`//` starts a comment). Unknown keys emit a warning (`config.md line N: unknown setting '...'`).
+## 3. `config.toml`
 
 | Key | Default | Meaning |
 | :--- | :--- | :--- |
-| `daily_videos` | `6` | Max total videos per day across all playlists (`0` = unlimited). Alias: `daily_total`. |
-| `daily_budget` | `90m` | Target total watch time per day (`0` = unlimited). Alias: `target_total`. |
-| `day_start` | `04:00` | Hour:minute when the logical day rolls over (`HH:MM`). |
-| `rest_day` | *(blank)* | Weekday with nothing scheduled (`mon`..`sun`), or blank for none. |
-| `refresh_hours` | `24` | Hours before cached playlist metadata is refetched. |
-| `on_complete` | `keep` | Default completion action: `keep`, `archive`, or `loop`. |
-| `auto_open` | `off` | `on` opens the play-all/chunk link automatically after generating. |
-| `prompt` | `on` | `on` enters the `done>` prompt when attached to a TTY. |
+| `daily_videos` | `6` | Maximum videos per day across all playlists. `0` = unlimited |
+| `daily_minutes` | `90` | Target watch time per day in minutes. `0` = unlimited. Accepts `2h` on the CLI |
+| `day_start` | `"04:00"` | When the logical day rolls over. Earlier times count as the previous day |
+| `rest_day` | `""` | Weekday with nothing scheduled (`mon`..`sun`), or blank |
+| `refresh_hours` | `24` | Age before cached playlist data is refetched |
+| `on_complete` | `"keep"` | Default when a playlist finishes: `keep`, `archive` (paused), or `loop` (reset) |
+| `auto_open` | `false` | Open the play-all link after generating |
+| `prompt` | `true` | Show the `done>` prompt in a terminal |
 
-### Internal Fixed Defaults (not exposed as user knobs)
-- Slot tolerance: `min_ratio = 0.70`, `max_ratio = 1.30`.
-- Default chunk length (when a playlist has no `target` / `due`): `30m`.
-- Minimum chunk size / anti-crumb threshold: `10m` (chunks round down to whole minutes; if remaining tail would be `< 10m`, absorb it into the current chunk).
-- Easy video max duration: `15m`.
-- Max IDs in one `watch_videos` play-all link: `25`.
-- Progress bar width: `10` unicode blocks (`█`/`░`, fallback ASCII if non-UTF8).
-- Area `#tags` in log: enabled; completion celebration: enabled; undo stack: `10` operations.
+Unknown keys and bad values are warnings with the key name. The run still works with defaults for the bad key.
 
----
+## 4. `playlists.toml`
 
-## 4. Bookmarks File (`yt-bookmarks.md`)
+```toml
+[area.Guitar]            # defaults for every playlist in this area
+mode = "ordered"
+daily = 2
+target_minutes = 30
 
-### Structure & Precedence
-- Any Markdown heading (`#`..`######`) defines an **area**. Sub-headings inherit their parent area's settings.
-- Links above all headings land in area `inbox`.
-- `key: value` lines directly under a heading (before its first link) set defaults for that area (`mode`, `daily`, `target`, `days`, `due`, `on_complete`).
-- Tokens after a link override area settings for that line only.
-- **Precedence**: `line > sub-heading > parent heading > config.md > built-in defaults`.
-
-### Unified Token Syntax
-Tokens may appear in **any order** after the link (or `[Title](url)` / bare `url`). Both `key value` and `key: value` forms are accepted (case-insensitive):
-
-| Token | Accepted Forms | Meaning |
-| :--- | :--- | :--- |
-| Mode | `ordered`, `shuffle`, `mode: ordered`, `mode: shuffle` | Pick next unwatched in order (default) or random unwatched. |
-| Count pace | `2`, `2/day`, `daily: 2`, `daily 2` | Max videos per day for this playlist. |
-| Time pace | `30m`, `1h`, `1h30m`, `target: 30m`, `target 30m` | Target watch time per day (`m`/`h` unit required). |
-| Deadline | `due 2027-01-15`, `due: 2027-01-15`, `by 2027-01-15`, `by: 2027-01-15` | Auto-boost daily budget to finish by `YYYY-MM-DD`. |
-| Weekdays | `days mon,wed,fri`, `days: mon,wed,fri` | Run only on these weekdays (`mon`..`sun`). |
-| Start offset | `from 4`, `from: 4` | Start at the Nth video; earlier entries count as watched. |
-| Flags | `reverse`, `pause` | `reverse` flips playlist order; `pause` skips this line. |
-| Completion | `keep`, `archive`, `loop`, `on_complete: archive` | Action when playlist reaches 0 unwatched videos. |
-
-- Trailing `// comment` or `<!-- comment -->` is ignored during parsing and preserved verbatim on rewrite.
-- Any unrecognized token emits `line N: unknown token '...'` and is **never** silently eaten without a warning.
-- Duplicate playlist/video IDs emit a warning; the first occurrence wins.
-
----
-
-## 5. YouTube URL Rules
-
-### Accepted Input Forms
-Any standard YouTube link (`youtube.com/watch?v=...`, `youtu.be/...`, `youtube.com/playlist?list=...`, `youtube.com/shorts/...`, `music.youtube.com/...`, extra query parameters like `&si=` or `&pp=`).
-- If a URL carries a `list=PL...` parameter, it is treated as that **playlist** (unless `list=` is rejected).
-- Otherwise if it carries a video ID, it is treated as a **single video**.
-
-### Rejected Links (with line-numbered warning)
-- Auto-generated mixes (`list=RD...`), Watch Later (`list=WL`), Liked Videos (`list=LL`).
-- Non-YouTube URLs.
-
-### Canonical Output Formats
-- Playlist bookmark: `[Title](https://www.youtube.com/playlist?list=PLAYLIST_ID)`
-- Single video bookmark: `[Title](https://youtu.be/VIDEO_ID)`
-- Video in playlist (log): `https://youtu.be/VIDEO_ID?list=PLAYLIST_ID` (never `&list=` without `?`)
-- Chunk link (log & terminal): `https://youtu.be/VIDEO_ID?list=PLAYLIST_ID&t=START` (or `?t=START` for standalone video; `START` in integer seconds).
-- Play-all link: `https://www.youtube.com/watch_videos?video_ids=ID1,ID2,...` (uses `youtube.com`, up to `25` whole un-done/un-skipped videos; excludes chunks because `watch_videos` cannot carry `?t=`).
-
-### Automatic Bookmark Normalization
-On commit, if a bookmark's URL wasn't canonical or its title was missing/raw-ID/URL, `yt-bookmarks.md` is atomically rewritten (after writing `yt-bookmarks.md.bak`) to `[Escaped Title](canonical_url)` while preserving indentation, list markers, tokens, and trailing comments. Unfetched lines keep their original text until metadata is available.
-
----
-
-## 6. Tracking & Candidates
-
-- **Tracked**: Every non-paused link in `yt-bookmarks.md`.
-- **Entry resolution**:
-  1. Start from cached entries (filtering out unavailable/private/live entries with hidden duration).
-  2. Apply `reverse` if set.
-  3. Slice from `from N` (`entries[N-1:]`; entries before `N` count toward `watched` progress).
-  4. Filter out IDs in `state.watched`.
-- **Unknown duration**: Entries fetched via flat playlist extraction with missing/`0` duration are resolved via single-video fetch when picked; if unavailable, marked hidden in cache and skipped.
-- **Watched scope**: `state.watched` is keyed by `video_id`. Watching a video marks it done in every playlist that contains it.
-- **Wake-up**: If a previously `finished` playlist gains new unwatched videos on refresh, its `finished` flag clears automatically and it re-enters scheduling.
-
----
-
-## 7. Daily Run & Scheduling Pipeline
-
-### Daily Run Sequence
-1. Load `config.md`, `yt-bookmarks.md`, `state.json`.
-2. **Sync ticks** from the watchlog (`[x]` boxes update `watched` / `resume`).
-3. If `state.today.date == effective_day` and `state.today.items` is non-empty, print today's list and stop (use `regen` to rebuild).
-4. Otherwise, clean up prior unchecked `yt`-generated todos in the watchlog, refresh stale active playlists, run the **4-stage scheduler**, write log + state, and print list + bars + links.
-5. Note: If all active playlists fail to fetch and have no cache, do **not** lock in an empty day—retry on the next run.
-
-### Stage 1: Day & Bookmark Filtering
-- If `rest_day` matches today's weekday, schedule nothing and report `"rest day: nothing scheduled"`.
-- Exclude a bookmark today if: `pause` is set, `day <= snooze_until`, today's weekday is not in `days`, or no unwatched candidates remain (excluding IDs already picked or skipped today).
-
-### Stage 2: Pacing Resolution (How `daily`, `target`, and `due` Interact)
-Each active bookmark resolves to a `Slot` with `(count_cap, time_target)`:
-1. **Default** (no `daily`, `target`, or `due` set): `count_cap = 1`, `time_target = None` (uses `default_chunk = 30m` only if video exceeds `39m`).
-2. **Count only** (`daily` set, no `target`, no `due`): `count_cap = daily`, `time_target = None` (chunks only if a single video exceeds `39m`, using `30m` chunks).
-3. **Time only** (`target` set, no `daily`): `count_cap = None` (no artificial `1`-video limit!), `time_target = target`.
-4. **Both `daily` and `target` set**: `count_cap = daily`, `time_target = target` (stops at whichever bound is hit first).
-5. **Deadline (`due YYYY-MM-DD`)**:
-   - Count scheduled days from today through `due` inclusive (respecting `days` and `rest_day`, minimum `1`).
-   - If `due < today`: warn `"overdue: <title> (due <date>), scheduling as normal"` and treat as normal priority + overdue tier.
-   - Else: `needed_per_day = remaining_seconds / scheduled_days_left`.
-   - `time_target = max(explicit_target or 0, needed_per_day)`.
-   - `count_cap = None` (inherited area `daily` never chokes a deadline).
-   - If `daily_budget > 0` and `needed_per_day > daily_budget`: flag `behind: needs X/day` (time target capped at `daily_budget` when global budget is active).
-
-### Stage 3: Priority, Fair Allocation & Chunking
-Slots are ordered by `(tier, last_served_playlist, last_served_area, bookmark_order)`:
-- **Tier 0**: Overdue or `behind` `due` playlists (earliest `due` first).
-- **Tier 1**: On-track `due` playlists (earliest `due` first).
-- **Tier 2**: Normal playlists (least recently served playlist first, then least recently served area).
-
-**Candidate Picking & Chunking (`shape_pick`)**:
-- `ordered`: Always inspect the **first** unwatched candidate (`candidates[0]`). Never skip ahead.
-- `shuffle`: If any candidate has an existing `resume > 0`, pick that in-progress video first so chunks are never abandoned; otherwise draw randomly from candidates not in `taken_ids` (retrying up to 3 times if a pick would exceed `slot.max_t` when the slot already has picks).
-- **Chunking decision**:
-  - Let `budget = slot.time_target or 30m`, `max_t = int(budget * 1.30)`, `room = max_t - slot.total`.
-  - If video `remaining = entry.dur - resume <= room` (or `<= 1.3 * 30m` when `time_target is None` and `slot.picks` is empty): serve whole (or final chunk from `resume` to `None`).
-  - Else if `slot.picks` is non-empty and `slot.total >= budget * 0.70`: stop adding to this slot for today.
-  - Else (video is too long for remaining room): cut a chunk starting at `resume`:
-    - `size = max(10m, (slot.time_target - slot.total) if slot.time_target else 30m)`, rounded down to whole minutes (`60s`).
-    - If `remaining - size < 10m`, absorb the crumb (`end = None`, plays to end); else `end = resume + size`.
-    - Resume point only advances when the chunk is marked `done`.
-
-**Global Cap Respect (2-Pass Round-Robin)**:
-Tracks running totals `used_videos` and `used_seconds` against `daily_videos` and `daily_budget` (where `0` means unlimited; time cap allows the `1.30x` single-pick tolerance on Pass 1 only so a single 35m pick isn't blocked by a 30m cap, and strict `daily_budget` on Pass 2):
-- **Pass 1 (Breadth — prevent starvation)**: Iterate slots in priority order; each slot may take **1 pick** if adding it fits `daily_videos` and `daily_budget * 1.30` (the very first pick of the day is always allowed if any candidate exists).
-- **Pass 2 (Depth — fulfill `daily` / `target` / `due`)**: Iterate slots in priority order; each slot fills remaining room up to its own `count_cap` and `time_target * 0.70` (min threshold) / `1.30` (max threshold), stopping as soon as global `daily_videos` or `daily_budget` is reached.
-- Update `state.last_served[bookmark.key]` and `state.last_served_area[bookmark.area]` **only** for slots that received at least 1 pick today.
-
-### Stage 4: Display Ordering (Warm-up)
-- Picks are grouped by playlist in priority order.
-- **Warm-up**: Identify the playlist group whose first pick is shortest; move that group to position 0 so today starts with the lowest-friction video.
-- Display ordering never changes which videos were selected or trimmed.
-
----
-
-## 8. Watchlog Format & Sync (`YYYY-yt-watchlog.md`)
-
-Reverse chronological (`## Week <ISO>` newest first, `### <Month> <Day><ord>` newest first):
-
-```markdown
-# 2026 YouTube log
-
-## Week 51
-
-### December 15th
-[▶ 2 videos · 26m](https://www.youtube.com/watch_videos?video_ids=g0000000001,g0000000002)
-- [ ] [Intro](https://youtu.be/g0000000001?list=PLGUITAR) 12m #guitar
-- [ ] [Open chords](https://youtu.be/g0000000002?list=PLGUITAR) 14m #guitar
-- [ ] [Deep dive · 1/4](https://youtu.be/g0000000004?list=PLGUITAR&t=0) 0:00–30:00 [25%] #guitar
-- ✦ Finished: Tiny (2 videos, 10m)
+[[playlist]]
+url = "https://www.youtube.com/playlist?list=PLxxxx"
+title = "Beginner course"    # filled in automatically when missing
+area = "Guitar"
+due = 2027-01-15
+days = ["mon", "wed", "fri"]
+from = 4                     # start at video #4; #1 to #3 count as watched
+reverse = false
+paused = false
+on_complete = "loop"
 ```
 
-### Placement, Cleanup & Sync Rules
-- **Placement**: Reuse existing week/day headings if present; else insert new week at top (below title/frontmatter) and new day at top of its week. Generated items sit above any hand-written notes under that day.
-- **Cleanup (on new day generation only)**: Remove earlier unchecked `- [ ]` lines matching `yt-thing`'s link format and old `▶` play-all lines. Keep all `- [x]` history, `✦ Finished:` lines, and hand-written notes. Remove emptied day/week headings.
-- **Sync**: Scanning the last `30` days of the watchlog on every command:
-  - A `- [x]` on a whole video marks `state.watched[vid] = today`.
-  - A `- [x]` on a chunk moves `state.resume[vid]` forward to the chunk end (never backward).
-  - Unchecking `- [x]` in the file is ignored—use `yt undo` to reverse.
+Entry keys: `url` (required), `title`, `area` (default `inbox`), `paused`, `mode`, `daily`, `target_minutes`, `days`, `due`, `on_complete`, `from`, `reverse`.
+Area keys: `mode`, `daily`, `target_minutes`, `days`, `due`, `on_complete`.
 
----
+Resolution for each setting: playlist entry, then area table, then `config.toml`, then built-in default. Built-in defaults: `mode = "ordered"`, no count or time target, no due date, every day allowed.
 
-## 9. CLI & Interactive Behavior
+Rules:
+- Links accept `youtu.be`, `youtube.com/watch`, `/shorts/`, `/embed/`, `/live/`, `music.youtube.com`, and `/playlist?list=`. Mixes (`RD…`), Watch Later (`WL`), Liked (`LL`), and channel pages are rejected with a reason.
+- A duplicate playlist or video id is skipped with a warning. The first occurrence wins.
+- An entry with an invalid URL or value is skipped, with a warning that names the playlist number.
+- Unknown keys are warnings, and the entry is still used.
+- `yt set` replaces the scheduling keys (`mode`, `daily`, `target_minutes`, `days`, `due`, `on_complete`, `from`, `reverse`) and keeps `paused`. `set NAME clear` removes them all.
 
-- **Number stability**: Items `1..N` keep their numbers all day. `done` shows `✓`; `skip` shows `-`.
-- **Interactive prompt** (`done>`): Bare numbers (`1 3`) run `done 1 3`; `+ NAME [N]` runs `more NAME [N]`; `q` / `quit` / `exit` / empty line exits.
-- **Command Interaction Contracts**:
-  - `done 1 3 | done all | done first N`: Marks watched/advances chunk resume, triggers `on_complete` when last candidate finishes, pushes undo snapshot, updates log.
-  - `skip N`: Marks pick skipped for today (does NOT mark watched; video returns tomorrow). If another active playlist in the same area was held back by global caps and has a candidate fitting the freed budget, promotes 1 pick from it.
-  - `more NAME [N]`: Adds `N` picks (default 1) from matching playlist or least-recently-picked playlist in matching area, using the same `shape_pick` logic (honors `resume`, `taken_ids`, and chunking).
-  - `easy`: Picks 1 random unwatched video `<= 15m` (or shortest available) from active (`not paused`, `not snoozed`) playlists, respecting `ordered` head-only rule and `resume` points.
-  - `undo`: Reverses the last `done`, `skip`, `more`, or `easy` (10 levels), restoring `state` and re-rendering the log.
-  - `regen`: Preserves today's `done` and `skipped` picks, clears remaining unchecked picks, and runs the scheduler into the **remaining** `daily_videos` and `daily_budget`.
-  - `check`: Offline validation of `config.md` + `yt-bookmarks.md`; prints warnings and a plain-English summary of every playlist's resolved schedule.
-  - `why`: Explains today's plan for every bookmark (why picked, why skipped/filtered, or why trimmed by daily cap).
-  - `status`: Per-area progress bars, watched/total, remaining time, 14-day pace ETA, due/behind flags, snoozes, paused, finished.
-  - `add [URL] [area] [schedule...]`: Adds a normalized link; prompts interactively for URL/area/schedule when omitted on a TTY.
-  - `set NAME [tokens...]` (`edit`): Updates scheduling tokens on a bookmark line (prompts interactively if tokens omitted; `clear` resets to defaults).
-  - `pause NAME` / `unpause NAME` / `rm NAME` (`remove`): Pauses, unpauses, or removes a bookmark line with `.bak` backup.
-  - `config [KEY [VALUE]]`: Views or validates and updates `config.md` settings from the CLI.
-  - **New/edited bookmark onboarding**: When `yt-thing` detects a newly pasted bookmark in `yt-bookmarks.md` with no explicit schedule, it prints what it understands (`ordered · 1/day (default)`) and, on a TTY, offers a one-line prompt to configure it before generating today's list. When an existing line's schedule tokens change, it notes the updated plain-English understanding.
-  - `snooze NAME DAYS`, `watched URL`, `reset NAME`, `refresh`, `doctor`, `install`, `init`, `list`, `link`, `open`, `go`, `help [CMD]`.
+## 5. Schedule words
 
----
+Used by `add`, `set`, and the interactive prompts. Both `key=value` and `key value` work where a value is needed.
 
-## 10. Resilience & Error Handling
+| Word | Sets |
+| :--- | :--- |
+| `2/day` or `2` | `daily = 2` |
+| `30m`, `1h`, `1h30m` | `target_minutes` (whole minutes, at least 1) |
+| `due 2027-01-15` or `by 2027-01-15` | `due` |
+| `days mon,wed,fri` | `days` |
+| `from 4` | `from` |
+| `shuffle` / `ordered` | `mode` |
+| `keep` / `archive` / `loop` | `on_complete` |
+| `reverse` | `reverse = true` |
+| `pause` / `unpause` | `paused` |
+| `clear` | resets scheduling to defaults (`set` only) |
 
-- **Fetch failures**: Each playlist fetches independently (`1s` pause between fetches). On error, fall back to cache and notify; after `3` consecutive fetch errors, stop network calls and use caches for the rest of the run.
-- **Corrupt `state.json`**: Automatically restore from `state.json.bak` with a warning; if both fail, start fresh with a warning.
-- **Unwritable storage**: Report the exact path/error and exit non-zero.
-- **Multi-device sync**: Designed for single-device or file-synced `void/`; state writes are atomic (`temp` + `os.replace`).
+Any other word is an error that names the word. Nothing is silently ignored.
+
+## 6. Daily scheduling
+
+For each run on a logical day (`day_start` applied):
+
+1. **Filter.** Drop paused playlists, snoozed playlists, playlists not active on this weekday, and everything on the rest day.
+2. **Candidates.** For each playlist, the unwatched videos after `from`. In `reverse` mode the order is flipped. Hidden and private entries are skipped.
+3. **Slots and tiers.**
+   - Tier 0: overdue due dates, or due dates that can't be met at the current pace. Allocated first.
+   - Tier 1: due dates that are on track. Allocated next. Pace = remaining time ÷ days left (one day of slack, minimum one day).
+   - Tier 2: everything else, with its own `daily` and `target_minutes`.
+4. **Allocate.** Three passes under `daily_videos` and `daily_minutes`:
+   - A: tiers 0 and 1 fill their own targets first.
+   - B: tier 2 gets one pick each, in rotation order, so no playlist starves.
+   - C: tier 2 gets its remaining count or time.
+   Rotation order: least recently served playlist first, then area.
+5. **Chunking.** A video longer than the slot budget is split into parts. Each part is a range with `start` and `end`. The part size is rounded down to whole minutes and is at least 10 minutes. A tail shorter than 10 minutes is merged into the previous part. The first pick of an empty slot may exceed the budget when that avoids a short crumb (a 40-minute video is served whole when the budget is 30 minutes).
+6. **Order.** Picks are grouped by playlist. Within each tier, the group with the shortest first item comes first, so the day starts with something quick.
+7. **Footer.** Shows total time against budget, videos against cap, and how many playlists got no pick because a cap stopped allocation, with the cap reason in parentheses (`capped by daily_videos`, `capped by daily_budget`). A playlist that received some picks but not its full target is not counted here. Playlists filtered out before allocation (`rest day`, `snoozed`, `paused`, `days filter`) are not counted either; `why` gives the reason for every playlist.
+
+`shuffle` picks a random unwatched video per slot. The random seed is the date plus the playlist id, so the same day always gives the same picks. `--seed` or `YT_SEED` overrides it.
+
+A playlist with no schedule keys gets one video per day.
+
+## 7. Watchlog
+
+`YYYY-yt-watchlog.md`, one file per year. Sections: year title, `## Week N`, `### Month Day`.
+
+- The first run of a day writes a `[▶ N videos · dur](…)` play-all link, then the items.
+- A whole video: `- [ ] [Title](https://youtu.be/ID?list=PL…) 12m #tag <!--yt {"v":"ID","s":0,"e":null} -->`.
+- A chunk: `- [ ] [Title · 2/4](…&t=1800) 30:00–1:00:00 [50%] #tag <!--yt {"v":"ID","s":1800,"e":3600} -->`.
+- `<!--yt {…} -->` is the machine marker. Sync reads only lines that start with `- [` and contain a marker. Hand-written lines are never changed.
+- On the first run of a new day, unchecked generated lines and the old play-all link are removed. Checked lines and hand-written lines stay.
+- A checked line marks a whole video watched. A checked chunk advances the resume point. Unchecking has no effect; use `undo`.
+- Only days within 30 days are read for sync, so old files are not rescanned.
+
+## 8. Commands
+
+Every command is available at the `done>` prompt without `yt`. Bare numbers mean `done`, `+ NAME` means `more`, and `s N` means `skip`.
+
+**Daily**
+- `run` (default): generate or show today's list, show the footer, and open the prompt.
+- `list`, `link`, `open`, `go`: redraw, print the play-all link, open it, or generate and open.
+- `done N…` / `done all` / `done first N`: mark picks watched. A chunk advances its resume point.
+- `skip N`: drop an item for today. It is not offered again today. A same-area playlist with nothing today may be promoted into the freed slot. Promotion is same-area only: a playlist from another area is never pulled into the slot, so area balance and the caps stand; if no same-area playlist fits, the slot stays empty.
+- `more NAME [N]`: add picks from a playlist or area. Ignores caps for the day but still avoids duplicates. For an area with several playlists it picks the one least recently picked.
+- `easy`: add one video of 15 minutes or less. For an ordered playlist only its next unwatched video is considered, so it never jumps ahead in a course; when no candidate is short, the shortest available one is added.
+- `regen`: rebuild the unchecked picks, keeping done and skipped ones.
+- `undo`: reverse the last `done`, `skip`, `more`, or `easy`. Up to 10 steps.
+
+`more` and `easy` are explicit requests, so they can add from a playlist that is off-day by `days` or the `rest_day` filter; they still skip paused and snoozed playlists and avoid duplicates.
+
+**Library**
+- `add [URL] [area] [schedule…]`: add a playlist or video. Without arguments, prompts for the URL, area, and schedule.
+- `set NAME [schedule…]` / `set NAME clear`: replace scheduling for one playlist. Prompts if no words are given.
+- `pause NAME`, `unpause NAME`, `rm NAME` (asks first on a terminal).
+- `snooze NAME DAYS`: hide a playlist for N days.
+- `watched URL`: mark one video watched, for example one seen outside yt.
+- `reset NAME`: mark a playlist unwatched again and clear its resume points.
+- `refresh`: refetch all active playlists now.
+
+**Inspect**
+- `check`: validate both TOML files and show each playlist's schedule in plain English. Exit 2 if any warning.
+- `why`: for each playlist, why it did or did not appear today. It does not generate the list; before the first `run` of a day it says `not generated yet` and never relabels a previous day's stored picks as today's.
+- `status`: progress bar, time left, ETA, due dates, and overdue or behind flags.
+
+**Setup**
+- `init`: write starter `config.toml` and `playlists.toml`. Never overwrites.
+- `config [KEY [VALUE]]`: show or change a setting.
+- `doctor`: data folder, file presence, write access, `yt-dlp` availability, and cache state.
+- `install`: write launcher shortcuts (Linux `~/.local/bin/yt`; Termux `~/.shortcuts`).
+- `help [COMMAND]`.
+
+Global flags: `--data-dir PATH`, `--date YYYY-MM-DD`, `--source NAME`, `--seed N`, `--no-prompt`, `--dry` (writes nothing), `-v`, `-h`.
+
+## 9. Playlist data and offline use
+
+- Playlist metadata is cached in `state.json` with a fetch time and the list of videos.
+- A cache older than `refresh_hours` is refetched on the next run that needs it.
+- If a fetch fails, the cached copy is used and the footer says `offline: using cache for …`.
+- After three consecutive fetch errors in one run, no more fetches are attempted in that run. A successful fetch resets the error count.
+- Fetches happen one at a time, with a short pause between them.
+- A playlist with no cache and a failed fetch is skipped with a note.
+- Private and unavailable videos are counted as hidden and never scheduled.
+
+## 10. Validation and exit codes
+
+- Exit 0: success.
+- Exit 2: a warning in `check`, an unknown command, or a TOML syntax error.
+- Warnings always name the file and the entry (`playlists.toml playlist #3: invalid date '2027-99-99'`).
+
+## 11. Out of scope
+
+- Chapter-based chunk boundaries.
+- Multi-day or weekly planning. `yt` plans today only.
+- Editing inside the Android UI beyond the features listed in the README.
+- A TUI or GUI on desktop.
+
+## 12. Decision notes
+
+Settled interpretations where the tests and the wording could otherwise disagree.
+
+- **Skip promotion stays inside the skipped item's area.** The filler must be another playlist in the same area that got no pick today. The `test_skip_more_and_easy` failure was a bad TOML migration: the old Markdown fixture placed `PLSHORT` under the Guitar heading, while the TOML copy omitted `area` (so it defaulted to `inbox`). The code matched this section; the fixture was corrected to `area = "Guitar"`.
+- **The footer summarizes caps; `why` explains filters.** The footer shows totals and cap-held count/reason. Rest-day, snoozed, paused, and weekday-filtered playlists are explained by `why`, not counted as cap-held.
+- **`easy` prefers a short next item but always adds something when the pool is non-empty.** When every next candidate is over 15 minutes it adds the shortest one rather than failing.

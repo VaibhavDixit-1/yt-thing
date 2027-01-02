@@ -1,7 +1,9 @@
-"""Atomic file I/O and path resolution."""
+"""Atomic file I/O and locating the user's data folder."""
 from __future__ import annotations
+
 import os
 from pathlib import Path
+
 from . import constants as C
 
 
@@ -13,7 +15,7 @@ def read_text(path: Path | str) -> str | None:
 
 
 def atomic_write(path: Path | str, text: str, backup: Path | str | None = None, dry: bool = False) -> bool:
-    """Write via temp file + os.replace. Keeps one backup of old content."""
+    """Write via temp file + os.replace. Keeps one backup of the old content."""
     if dry:
         return False
     p = Path(path)
@@ -39,30 +41,29 @@ def atomic_write(path: Path | str, text: str, backup: Path | str | None = None, 
     return True
 
 
-def resolve_void(explicit: str | None = None) -> Path:
+def resolve_data_dir(explicit: str | None = None) -> Path:
+    """First match wins: --data-dir, YT_DATA_DIR, the Android folder if present, else ~/void."""
     if explicit:
         return Path(explicit).expanduser()
-    env = os.environ.get(C.VOID_ENV)
-    if env:
-        return Path(env).expanduser()
-    android = Path(C.VOID_ANDROID)
+    from_env = os.environ.get(C.DATA_DIR_ENV)
+    if from_env:
+        return Path(from_env).expanduser()
+    android = Path(C.ANDROID_DATA_DIR)
     if android.exists():
         return android
-    return Path(C.VOID_LINUX).expanduser()
+    return Path(C.LINUX_DATA_DIR).expanduser()
 
 
 class Paths:
-    def __init__(self, void: Path, flat: bool = False):
-        self.void = void
-        if flat or any((void / f).exists() for f in (C.BOOKMARKS_FILE, C.CONFIG_FILE, C.STATE_FILE)):
-            self.control = void
-        else:
-            self.control = void / C.CONTROL_DIR
-        self.config = self.control / C.CONFIG_FILE
-        self.bookmarks = self.control / C.BOOKMARKS_FILE
-        self.bookmarks_bak = self.control / C.BOOKMARKS_BAK
-        self.state = self.control / C.STATE_FILE
-        self.state_bak = self.control / C.STATE_BAK
+    """Every file yt reads or writes, all directly inside the data folder."""
 
-    def log(self, year: int) -> Path:
-        return self.control / C.LOG_FILE.format(year=year)
+    def __init__(self, data_dir: Path):
+        self.data_dir = data_dir
+        self.config = data_dir / C.CONFIG_FILE
+        self.playlists = data_dir / C.PLAYLISTS_FILE
+        self.playlists_bak = data_dir / C.PLAYLISTS_BAK
+        self.state = data_dir / C.STATE_FILE
+        self.state_bak = data_dir / C.STATE_BAK
+
+    def watchlog(self, year: int) -> Path:
+        return self.data_dir / C.WATCHLOG_FILE.format(year=year)

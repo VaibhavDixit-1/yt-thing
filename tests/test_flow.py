@@ -14,64 +14,70 @@ os.environ["YT_SEED"] = "1"
 
 from ytlib.cli import main  # noqa: E402
 
-BOOKMARKS = """## Guitar
-mode: ordered
-daily: 2
-target: 30m
+PLAYLISTS = """[area.Guitar]
+mode = "ordered"
+daily = 2
+target_minutes = 30
 
-- https://www.youtube.com/playlist?list=PLGUITAR
+[[playlist]]
+url = "https://www.youtube.com/playlist?list=PLGUITAR"
+area = "Guitar"
 
-## GATE
-mode: shuffle
-target: 20m
+[area.GATE]
+mode = "shuffle"
+target_minutes = 20
 
-### Signals
-- [Signals](https://www.youtube.com/watch?v=x1234567&list=PLGATE) ordered due 2026-12-20
+[[playlist]]
+url = "https://www.youtube.com/watch?v=x1234567&list=PLGATE"
+area = "GATE"
+title = "Signals"
+due = 2026-12-20
 """
 
 
 class FlowTests(unittest.TestCase):
     def setUp(self):
-        self.void = Path(tempfile.mkdtemp())
-        (self.void / "control" / "yt").mkdir(parents=True)
-        self.set_bookmarks(BOOKMARKS)
+        self.data_dir = Path(tempfile.mkdtemp())
+        self.set_playlists(PLAYLISTS)
 
     def tearDown(self):
-        shutil.rmtree(self.void, ignore_errors=True)
+        shutil.rmtree(self.data_dir, ignore_errors=True)
 
-    def set_bookmarks(self, text):
-        (self.void / "control" / "yt" / "yt-bookmarks.md").write_text(text, encoding="utf-8")
+    def set_playlists(self, text):
+        (self.data_dir / "playlists.toml").write_text(text, encoding="utf-8")
 
     def set_config(self, text):
-        (self.void / "control" / "yt" / "config.md").write_text(text, encoding="utf-8")
+        (self.data_dir / "config.toml").write_text(text, encoding="utf-8")
 
     def yt(self, date, *args):
         buf = []
         main(
-            ["--void", str(self.void), "--source", "fake", "--no-prompt", "--date", date, *args],
+            ["--data-dir", str(self.data_dir), "--source", "fake", "--no-prompt", "--date", date, *args],
             out=buf.append,
         )
         return "\n".join(buf)
 
-    def log(self):
-        return (self.void / "control" / "yt" / "2026-yt-watchlog.md").read_text(encoding="utf-8")
+    def watchlog(self):
+        return (self.data_dir / "2026-yt-watchlog.md").read_text(encoding="utf-8")
 
     def test_time_logic_and_log(self):
         out = self.yt("2026-12-15")
         self.assertIn("Intro", out)
         self.assertIn("Open chords", out)
         self.assertNotIn("Strumming", out)
-        log = self.log()
+        log = self.watchlog()
         self.assertIn("## Week 51", log)
         self.assertIn("### December 15th", log)
         self.assertIn("(https://youtu.be/g0000000001?list=PLGUITAR)", log)
         self.assertIn("watch_videos?video_ids=", log)
+        self.assertIn('<!--yt {"v":"g0000000001","s":0,"e":null} -->', log)
 
-    def test_bookmarks_normalised(self):
+    def test_titles_backfilled_into_playlists(self):
         self.yt("2026-12-15")
-        text = (self.void / "control" / "yt" / "yt-bookmarks.md").read_text(encoding="utf-8")
-        self.assertIn("[Guitar course](https://www.youtube.com/playlist?list=PLGUITAR)", text)
-        self.assertIn("[Signals](https://www.youtube.com/playlist?list=PLGATE) ordered due 2026-12-20", text)
+        text = (self.data_dir / "playlists.toml").read_text(encoding="utf-8")
+        self.assertIn('title = "Guitar course"', text)
+        self.assertIn("due = 2026-12-20", text)
+        self.assertIn('title = "Signals"', text)
 
     def test_idempotent_same_day(self):
         a = self.yt("2026-12-15")
@@ -82,36 +88,74 @@ class FlowTests(unittest.TestCase):
         self.yt("2026-12-15")
         out = self.yt("2026-12-15", "done", "1")
         self.assertIn("✓", out)
-        self.assertIn("- [x]", self.log())
+        self.assertIn("- [x]", self.watchlog())
         out = self.yt("2026-12-15", "undo")
         self.assertIn("undid done", out)
-        self.assertNotIn("- [x]", self.log())
+        self.assertNotIn("- [x]", self.watchlog())
 
         self.yt("2026-12-15", "done", "all")
         out = self.yt("2026-12-16")
         self.assertIn("Strumming", out)
         self.assertNotIn("Intro", out)
-        log = self.log()
+        log = self.watchlog()
         self.assertTrue(log.index("December 16th") < log.index("December 15th"))
 
     def test_cleanup_and_tick_sync(self):
         self.yt("2026-12-15")
-        p = self.void / "control" / "yt" / "2026-yt-watchlog.md"
+        p = self.data_dir / "2026-yt-watchlog.md"
         p.write_text(p.read_text(encoding="utf-8").replace("- [ ] [Intro]", "- [x] [Intro]"), encoding="utf-8")
         out = self.yt("2026-12-15", "list")
         self.assertRegex(out, r"\d ✓ Intro")
 
         self.yt("2026-12-16")
-        log = self.log()
-        d15 = log[log.index("December 15th") :]
+        log = self.watchlog()
+        d15 = log[log.index("December 15th"):]
         self.assertEqual(len(re.findall(r"- \[ \]", d15)), 0)
         self.assertEqual(len(re.findall(r"- \[x\]", d15)), 1)
 
+    def test_prev_year_tick_inside_window_applies_next_year(self):
+        (self.data_dir / "2025-yt-watchlog.md").write_text(
+            '# 2025 YouTube log\n\n## Week 51\n### December 20th\n'
+            '- [x] [Intro](https://youtu.be/g0000000001?list=PLGUITAR) 12m '
+            '<!--yt {"v":"g0000000001","s":0,"e":null} -->\n',
+            encoding="utf-8",
+        )
+        out = self.yt("2026-01-05")  # 16 days later: inside the 30-day tick window
+        self.assertNotIn("Intro", out)
+        self.assertIn("Open chords", out)
+
+    def test_prev_year_tick_outside_window_is_ignored(self):
+        (self.data_dir / "2025-yt-watchlog.md").write_text(
+            '# 2025 YouTube log\n\n## Week 51\n### December 20th\n'
+            '- [x] [Intro](https://youtu.be/g0000000001?list=PLGUITAR) 12m '
+            '<!--yt {"v":"g0000000001","s":0,"e":null} -->\n',
+            encoding="utf-8",
+        )
+        out = self.yt("2026-02-15")  # 57 days later: outside the window
+        self.assertIn("Intro", out)
+
+    def test_why_before_new_day_generation_does_not_show_old_picks(self):
+        self.yt("2026-12-15")
+        # New logical day, but `why` runs before `run`: it must not relabel
+        # yesterday's stored picks as today's.
+        out = self.yt("2026-12-16", "why")
+        self.assertNotIn("today:", out)
+        self.assertIn("not generated yet", out)
+
+        # Once the day is generated, why reports the new picks normally.
+        self.yt("2026-12-16")
+        out = self.yt("2026-12-16", "why")
+        self.assertIn("today:", out)
+
     def test_skip_more_and_easy(self):
-        self.set_bookmarks(BOOKMARKS.replace("## GATE", "- https://www.youtube.com/playlist?list=PLSHORT 1\n\n## GATE"))
-        self.set_config("daily_videos: 2\n")
+        # PLSHORT sits in Guitar, like the old markdown test's link before ## GATE:
+        # it is held back by daily_videos=2, so skipping Intro promotes T one.
+        self.set_playlists(
+            PLAYLISTS
+            + '\n[[playlist]]\nurl = "https://www.youtube.com/playlist?list=PLSHORT"\narea = "Guitar"\ndaily = 1\n'
+        )
+        self.set_config("daily_videos = 2\n")
         out = self.yt("2026-12-15")
-        # PLSHORT was held back by daily_videos=2; skipping Intro promotes T one!
         n = [l for l in out.splitlines() if "Intro" in l][0].split()[0]
         out = self.yt("2026-12-15", "skip", n)
         self.assertIn("skipped", out)
@@ -120,33 +164,40 @@ class FlowTests(unittest.TestCase):
         out = self.yt("2026-12-15", "more", "guitar")
         self.assertIn("Open chords", out)
         out = self.yt("2026-12-15", "easy")
-        self.assertIn("Sig", out)
+        # T one was promoted and T two is the shortest unwatched video left.
+        self.assertIn("T two", out)
+        self.assertIn("manual: easy", out)
 
     def test_chunks_long_video(self):
-        self.set_bookmarks("## Guitar\nmode: ordered\ntarget: 30m\n\n- https://www.youtube.com/playlist?list=PLGUITAR from 4\n")
+        self.set_playlists(
+            '[area.Guitar]\nmode = "ordered"\ntarget_minutes = 30\n\n'
+            '[[playlist]]\nurl = "https://www.youtube.com/playlist?list=PLGUITAR"\narea = "Guitar"\nfrom = 4\n'
+        )
         out = self.yt("2026-12-15")
         self.assertIn("part 1/", out)
         self.assertIn("0:00–30:00", out)
-        self.assertIn("[25%]", self.log())
+        self.assertIn("[25%]", self.watchlog())
         self.yt("2026-12-15", "done", "1")
         out = self.yt("2026-12-16")
         self.assertIn("part 2/", out)
         self.assertIn("30:00–1:00:00", out)
-        self.assertIn("t=1800", self.log())
+        self.assertIn("t=1800", self.watchlog())
         self.assertNotIn("Outro", out)
 
     def test_celebration_and_archive(self):
-        self.set_bookmarks("## Misc\n- https://www.youtube.com/playlist?list=PLSHORT 2 archive\n")
+        self.set_playlists(
+            '[[playlist]]\nurl = "https://www.youtube.com/playlist?list=PLSHORT"\n'
+            'area = "Misc"\ndaily = 2\non_complete = "archive"\n'
+        )
         self.yt("2026-12-15")
         out = self.yt("2026-12-15", "done", "all")
         self.assertIn("finished: 2 videos", out)
-        self.assertIn("✦ Finished: Tiny", self.log())
-        btext = (self.void / "control" / "yt" / "yt-bookmarks.md").read_text(encoding="utf-8")
-        self.assertIn("## Done", btext)
-        self.assertIn("pause", btext)
+        self.assertIn("✦ Finished: Tiny", self.watchlog())
+        text = (self.data_dir / "playlists.toml").read_text(encoding="utf-8")
+        self.assertIn("paused = true", text)
 
     def test_rest_day_and_offline_and_dry(self):
-        self.set_config("rest_day: sun\n")
+        self.set_config('rest_day = "sun"\n')
         out = self.yt("2026-12-20")
         self.assertIn("rest day", out)
 
@@ -159,17 +210,16 @@ class FlowTests(unittest.TestCase):
         finally:
             os.environ["YT_FAKE_SOURCE"] = str(ROOT / "tests" / "fixtures" / "fake.json")
 
-        void2 = Path(tempfile.mkdtemp())
+        dry_dir = Path(tempfile.mkdtemp())
         try:
-            (void2 / "control" / "yt").mkdir(parents=True)
-            (void2 / "control" / "yt" / "yt-bookmarks.md").write_text(BOOKMARKS, encoding="utf-8")
+            (dry_dir / "playlists.toml").write_text(PLAYLISTS, encoding="utf-8")
             buf = []
-            main(["--void", str(void2), "--source", "fake", "--no-prompt", "--date", "2026-12-15", "--dry"], out=buf.append)
+            main(["--data-dir", str(dry_dir), "--source", "fake", "--no-prompt", "--date", "2026-12-15", "--dry"], out=buf.append)
             self.assertIn("dry run", "\n".join(buf))
-            self.assertFalse((void2 / "control" / "yt" / "2026-yt-watchlog.md").exists())
-            self.assertFalse((void2 / "control" / "yt" / "state.json").exists())
+            self.assertFalse((dry_dir / "2026-yt-watchlog.md").exists())
+            self.assertFalse((dry_dir / "state.json").exists())
         finally:
-            shutil.rmtree(void2, ignore_errors=True)
+            shutil.rmtree(dry_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

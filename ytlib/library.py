@@ -24,9 +24,6 @@ class Library:
         c = self.cached(bm)
         return (c or {}).get("title") or bm.key
 
-    def titles_map(self, bms: List[Bookmark]) -> dict[str, str]:
-        return {bm.key: (self.cached(bm) or {}).get("title", "") for bm in bms}
-
     def fresh(self, bm: Bookmark) -> bool:
         c = self.cached(bm)
         if not c or not c.get("entries"):
@@ -88,6 +85,30 @@ class Library:
             out.reverse()
         return out
 
+    def first_candidate(self, bm: Bookmark, taken: set[str]) -> Entry | None:
+        """First unwatched entry in display order, without building the whole list.
+
+        Equivalent to the first element of candidates() excluding taken ids:
+        hidden entries are dropped, then `from` is applied, then watched/taken.
+        """
+        c = self.cached(bm)
+        if not c:
+            return None
+        watched = self.ctx.state.watched
+        skip = self.from_n(bm) - 1
+        raw = c["entries"]
+        seq = reversed(raw) if bm.reverse else raw
+        for e in seq:
+            if e["d"] == C.HIDDEN_DUR:
+                continue
+            if skip > 0:
+                skip -= 1
+                continue
+            if e["id"] in watched or e["id"] in taken:
+                continue
+            return Entry(e["id"], e["t"], e["d"])
+        return None
+
     def from_n(self, bm: Bookmark) -> int:
         return max(1, bm.from_n) if bm.from_n else 1
 
@@ -97,13 +118,14 @@ class Library:
 
     def progress(self, bm: Bookmark) -> tuple[int, int]:
         ents = self.entries(bm)
-        fn = self.from_n(bm)
-        w = self.ctx.state.watched
-        watched = min(fn - 1, len(ents)) + sum(1 for e in ents[fn - 1 :] if e.id in w)
+        start = self.from_n(bm)
+        watched_ids = self.ctx.state.watched
+        watched = min(start - 1, len(ents)) + sum(1 for e in ents[start - 1 :] if e.id in watched_ids)
         return watched, len(ents)
 
-    def remaining_sec(self, bm: Bookmark) -> int:
-        cands = self.candidates(bm)
+    def remaining_sec(self, bm: Bookmark, cands: List[Entry] | None = None) -> int:
+        if cands is None:
+            cands = self.candidates(bm)
         res = self.ctx.state.resume
         known = [e.dur for e in cands if e.dur > 0]
         est_dur = int(sum(known) / len(known)) if known else C.DEFAULT_CHUNK_SEC

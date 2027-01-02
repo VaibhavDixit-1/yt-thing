@@ -1,16 +1,20 @@
 """Entry point: flag parsing, context lifecycle, tick sync, and interactive prompt."""
 from __future__ import annotations
+
 import datetime as dt
 import os
 import random
 import shlex
 import sys
+import tomllib
+
 from . import actions
 from . import commands
+from . import config
 from . import constants as C
 from . import fsutil
 from . import log
-from . import parser
+from . import playlists
 from . import sources
 from . import timeutil as T
 from .models import DayPlan
@@ -50,6 +54,7 @@ class Ctx:
     ):
         self.paths = paths
         self.config = config
+        self.config_raw: dict = {}
         self.state = state
         self.source = source
         self.now = now
@@ -67,6 +72,7 @@ class Ctx:
         from .library import Library
         self.lib = Library(self)
         self.today = DayPlan.from_dict(state.data.get("today"))
+        self.raw = playlists.Raw()
         self.bookmarks = []
         self.bm_by_key = {}
         self.warnings: list[str] = []
@@ -105,28 +111,52 @@ class Ctx:
         self.bookmarks = bms
         self.bm_by_key = {b.key: b for b in bms}
 
-    def reparse_bookmarks(self):
-        bms, warns = parser.parse_bookmarks(fsutil.read_text(self.paths.bookmarks), self.config)
+    def rebuild_bookmarks(self):
+        bms, warns = playlists.build(self.raw, self.config)
         self.set_bookmarks(bms)
         for w in warns:
             if w not in self.warnings:
                 self.warnings.append(w)
+
+    def save_playlists(self, raw: playlists.Raw):
+        """Write playlists.toml (unless dry), then rebuild bookmarks from memory."""
+        fsutil.atomic_write(
+            self.paths.playlists,
+            playlists.dump(raw),
+            backup=self.paths.playlists_bak,
+            dry=self.dry,
+        )
+        self.raw = raw
+        self.rebuild_bookmarks()
 
     def commit(self):
         if self.log_dirty:
             log.write_day(self, self.new_day)
         self.log_dirty = False
         self.new_day = False
-
-        text = fsutil.read_text(self.paths.bookmarks)
-        if text is not None and self.bookmarks:
-            titles = self.lib.titles_map(self.bookmarks)
-            new = parser.render_bookmarks(self.bookmarks, text, titles, self.archive_keys, self.day_iso)
-            fsutil.atomic_write(self.paths.bookmarks, new, backup=self.paths.bookmarks_bak, dry=self.dry)
-        self.archive_keys.clear()
+        self._persist_bookkeeping()
         if self.bookmarks or self.paths.state.exists():
             self.state.data["today"] = self.today.to_dict()
             self.state.save(self.paths, self.dry)
+
+    def _persist_bookkeeping(self):
+        """Write archive pauses and backfilled titles back to playlists.toml."""
+        changed = False
+        for bm in self.bookmarks:
+            if bm.line_no >= len(self.raw.playlists):
+                continue
+            entry = self.raw.playlists[bm.line_no]
+            if bm.key in self.archive_keys and not entry.get("paused"):
+                entry["paused"] = True
+                changed = True
+            if not entry.get("title"):
+                cached_title = (self.lib.cached(bm) or {}).get("title")
+                if cached_title:
+                    entry["title"] = cached_title
+                    changed = True
+        self.archive_keys.clear()
+        if changed:
+            self.save_playlists(self.raw)
 
     def flush_messages(self):
         for w in self.warnings:
@@ -142,7 +172,7 @@ def parse_flags(argv: list[str]) -> tuple[dict, list[str]]:
     flags = {
         "dry": False,
         "date": None,
-        "void": None,
+        "data_dir": None,
         "no_prompt": False,
         "source": None,
         "seed": None,
@@ -160,8 +190,8 @@ def parse_flags(argv: list[str]) -> tuple[dict, list[str]]:
             flags["verbose"] = True
         elif a in ("-h", "--help"):
             flags["help"] = True
-        elif a in ("--date", "--void", "--source", "--seed") and i + 1 < len(argv):
-            flags[a[2:]] = argv[i + 1]
+        elif a in ("--date", "--data-dir", "--source", "--seed") and i + 1 < len(argv):
+            flags[a[2:].replace("-", "_")] = argv[i + 1]
             i += 1
         else:
             rest.append(a)
@@ -169,9 +199,21 @@ def parse_flags(argv: list[str]) -> tuple[dict, list[str]]:
     return flags, rest
 
 
+def _toml_error(path, err: Exception, out) -> None:
+    out(f"yt: {path}: {err}")
+    raise SystemExit(2)
+
+
 def build(flags: dict, out=print, ask_fn=input) -> Ctx:
-    paths = fsutil.Paths(fsutil.resolve_void(flags["void"]))
-    cfg, cfg_warns, cfg_notes = parser.parse_config(fsutil.read_text(paths.config))
+    paths = fsutil.Paths(fsutil.resolve_data_dir(flags["data_dir"]))
+    try:
+        cfg, cfg_values, cfg_warns = config.load(fsutil.read_text(paths.config))
+    except tomllib.TOMLDecodeError as e:
+        _toml_error(paths.config, e, out)
+    try:
+        raw = playlists.load_raw(fsutil.read_text(paths.playlists))
+    except tomllib.TOMLDecodeError as e:
+        _toml_error(paths.playlists, e, out)
     early = list(cfg_warns)
 
     state = State.load(paths, early.append)
@@ -211,12 +253,10 @@ def build(flags: dict, out=print, ask_fn=input) -> Ctx:
         verbose=flags["verbose"],
         seed=seed,
     )
+    ctx.config_raw = cfg_values
     ctx.warnings.extend(early)
-    for n in cfg_notes:
-        ctx.note(n)
-    bms, bm_warns = parser.parse_bookmarks(fsutil.read_text(paths.bookmarks), cfg)
-    ctx.set_bookmarks(bms)
-    ctx.warnings.extend(bm_warns)
+    ctx.raw = raw
+    ctx.rebuild_bookmarks()
     return ctx
 
 

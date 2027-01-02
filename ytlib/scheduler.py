@@ -24,31 +24,33 @@ def taken_ids(ctx) -> set[str]:
 
 
 def day_allowed(bm: Bookmark, date: dt.date, cfg) -> bool:
-    wd = T.weekday_abbr(date)
-    if cfg.rest_day and wd == cfg.rest_day:
+    weekday = T.weekday_abbr(date)
+    if cfg.rest_day and weekday == cfg.rest_day:
         return False
-    if bm.days and wd not in bm.days:
+    if bm.days and weekday not in bm.days:
         return False
     return True
 
 
 def days_left(bm: Bookmark, due: dt.date, ctx) -> int:
     until = ctx.state.snooze.get(bm.key)
-    n, d = 0, ctx.day
-    while d <= due:
-        if day_allowed(bm, d, ctx.config) and not (until and d.isoformat() <= until):
-            n += 1
-        d += dt.timedelta(days=1)
-    return max(1, n)
+    count, day = 0, ctx.day
+    while day <= due:
+        if day_allowed(bm, day, ctx.config) and not (until and day.isoformat() <= until):
+            count += 1
+        day += dt.timedelta(days=1)
+    return max(1, count)
 
 
-def due_pace(bm: Bookmark, ctx) -> tuple[int, int, float, float]:
+def due_pace(bm: Bookmark, ctx, cands: List[Entry] | None = None) -> tuple[int, int, float, float]:
     """Return (days_left, pace_days, need_sec_per_day, need_vids_per_day) for a due bookmark."""
-    dl = days_left(bm, bm.due, ctx)
-    pace_days = max(1, dl - 1)
-    rem_sec = ctx.lib.remaining_sec(bm)
-    rem_vids = len(ctx.lib.candidates(bm))
-    return dl, pace_days, rem_sec / pace_days, rem_vids / pace_days
+    if cands is None:
+        cands = ctx.lib.candidates(bm)
+    left = days_left(bm, bm.due, ctx)
+    pace_days = max(1, left - 1)
+    rem_sec = ctx.lib.remaining_sec(bm, cands)
+    rem_vids = len(cands)
+    return left, pace_days, rem_sec / pace_days, rem_vids / pace_days
 
 
 def filter_active(bms: List[Bookmark], ctx) -> List[Bookmark]:
@@ -164,11 +166,10 @@ def pick_one_for_slot(slot: Slot, ctx) -> Pick | None:
     taken = taken_ids(ctx)
     rng = slot_rng(ctx, bm.key)
     while True:
-        cands = [e for e in ctx.lib.candidates(bm) if e.id not in taken]
-        if not cands:
-            return None
-
         if bm.mode == "shuffle":
+            cands = [e for e in ctx.lib.candidates(bm) if e.id not in taken]
+            if not cands:
+                return None
             in_prog = [e for e in cands if ctx.state.resume.get(e.id, 0) > 0]
             if in_prog:
                 cand = in_prog[0]
@@ -183,7 +184,9 @@ def pick_one_for_slot(slot: Slot, ctx) -> Pick | None:
                                 cand = alt
                                 break
         else:
-            cand = cands[0]
+            cand = ctx.lib.first_candidate(bm, taken)
+            if cand is None:
+                return None
 
         resolved = ctx.lib.resolve(cand)
         if resolved is None:
@@ -196,7 +199,13 @@ def pick_one_for_slot(slot: Slot, ctx) -> Pick | None:
         return pick
 
 
-def make_slot(bm: Bookmark, index: int, ctx, existing_picks: List[Pick] | None = None) -> Slot:
+def make_slot(
+    bm: Bookmark,
+    index: int,
+    ctx,
+    existing_picks: List[Pick] | None = None,
+    cands: List[Entry] | None = None,
+) -> Slot:
     existing = [p for p in (existing_picks or []) if p.key == bm.key and p.done]
     seed_total = sum(p.dur for p in existing)
 
@@ -205,6 +214,7 @@ def make_slot(bm: Bookmark, index: int, ctx, existing_picks: List[Pick] | None =
     tier = 2
     behind_need: int | None = None
     reason = ""
+    pace = None
 
     if bm.due is not None:
         if bm.due < ctx.day:
@@ -214,12 +224,13 @@ def make_slot(bm: Bookmark, index: int, ctx, existing_picks: List[Pick] | None =
             time_target = bm.target
             reason = f"overdue (due {bm.due.isoformat()})"
         else:
-            dl, _, need_sec, _ = due_pace(bm, ctx)
+            pace = due_pace(bm, ctx, cands)
+            days_left, _, need_sec, _ = pace
             desired = max(bm.target or 0, int(math.ceil(need_sec)))
             time_target = desired
             tier = 1
             count_cap = None
-            reason = f"due in {dl}d, needs {T.fmt_dur(need_sec)}/day"
+            reason = f"due in {days_left}d, needs {T.fmt_dur(need_sec)}/day"
             # remaining_sec already excludes today's done picks, so don't double-count seed_total
             seed_total = 0
             existing = []
@@ -251,6 +262,7 @@ def make_slot(bm: Bookmark, index: int, ctx, existing_picks: List[Pick] | None =
         total=seed_total,
     )
     slot._existing_count = len(existing)  # type: ignore[attr-defined]
+    slot._pace = pace  # type: ignore[attr-defined]
     return slot
 
 
@@ -258,31 +270,35 @@ def build_slots(active: List[Bookmark], ctx, existing_picks: List[Pick] | None =
     slots: List[Slot] = []
     taken = taken_ids(ctx)
     for idx, bm in enumerate(active):
-        if ctx.state.finished.get(bm.key) and ctx.lib.candidates(bm):
+        cands = ctx.lib.candidates(bm)
+        if ctx.state.finished.get(bm.key) and cands:
             ctx.state.finished.pop(bm.key, None)
-        if not [e for e in ctx.lib.candidates(bm) if e.id not in taken]:
+        if not any(e.id not in taken for e in cands):
             _explain_empty(ctx, bm)
             continue
-        slots.append(make_slot(bm, idx, ctx, existing_picks))
+        slots.append(make_slot(bm, idx, ctx, existing_picks, cands=cands))
 
     # Collective & individual feasibility check for on-time due playlists
     on_time_due = [s for s in slots if s.due is not None and s.due >= ctx.day]
     if on_time_due:
         budget = ctx.config.daily_budget
         max_vids = ctx.config.daily_videos
-        paces = {s.bm.key: due_pace(s.bm, ctx) for s in on_time_due}
+        paces = {}
+        for s in on_time_due:
+            pace = getattr(s, "_pace", None)
+            paces[s.bm.key] = pace if pace is not None else due_pace(s.bm, ctx)
         total_sec = sum(paces[s.bm.key][2] for s in on_time_due)
         total_vids = sum(paces[s.bm.key][3] for s in on_time_due)
         sum_over_budget = budget > 0 and total_sec > budget
         sum_over_vids = max_vids > 0 and total_vids > max_vids
 
         for s in on_time_due:
-            dl, _, need_sec, need_vids = paces[s.bm.key]
+            days_left, _, need_sec, need_vids = paces[s.bm.key]
             ind_over = (budget > 0 and need_sec > budget) or (max_vids > 0 and need_vids > max_vids)
             if ind_over or sum_over_budget or sum_over_vids:
                 s.tier = 0
                 s.behind_need = int(math.ceil(need_sec))
-                s.reason = f"due in {dl}d (behind), needs {T.fmt_dur(need_sec)}/day"
+                s.reason = f"due in {days_left}d (behind), needs {T.fmt_dur(need_sec)}/day"
                 if budget > 0 and (s.time_target or 0) > budget:
                     s.time_target = budget
                 if ind_over:

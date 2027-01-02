@@ -1,17 +1,21 @@
 """CLI commands, interactive QOL workflows, and grouped help."""
 from __future__ import annotations
+
 import datetime as dt
 import math
 import os
+import shlex
 import shutil
 import subprocess
 import sys
 import webbrowser
 from pathlib import Path
+
 from . import actions
+from . import config
 from . import constants as C
 from . import fsutil
-from . import parser
+from . import playlists
 from . import scheduler
 from . import timeutil as T
 from . import urls
@@ -59,9 +63,9 @@ def open_url(url: str) -> bool:
 
 
 def best_link(ctx) -> str | None:
-    pa = urls.play_all(ctx.today.items)
-    if pa:
-        return pa[0]
+    play_all = urls.play_all(ctx.today.items)
+    if play_all:
+        return play_all[0]
     for p in ctx.today.items:
         if p.is_chunk and not p.done and not p.skipped:
             return urls.video_url(p, p.start)
@@ -91,8 +95,7 @@ def choose_bookmark(ctx, bms):
     for i, b in enumerate(bms, 1):
         ctx.say(f"  {i} {ctx.lib.title(b)} {C.SYM_DOT} {b.area}")
     try:
-        raw = ctx.ask("> ").strip()
-        n = int(raw)
+        n = int(ctx.ask("> ").strip())
         if 1 <= n <= len(bms):
             return bms[n - 1]
     except (ValueError, EOFError, KeyboardInterrupt):
@@ -108,33 +111,53 @@ def resolve_one(ctx, query: str):
     return choose_bookmark(ctx, hits)
 
 
-def _validate_tokens_input(raw_tokens: str, label: str = "input") -> tuple[str, list[str]]:
-    warns: list[str] = []
-    parser.parse_tokens(raw_tokens.split(), 1, warns, label=label)
-    return raw_tokens.strip(), warns
-
-
-def _prompt_schedule_tokens(ctx, prompt_text: str) -> str | None:
+def _ask_schedule(ctx, prompt_text: str) -> dict | None:
+    """Prompt for schedule words. None = keep current; {} = clear to defaults."""
     while True:
         ans = ctx.ask(prompt_text).strip()
-        if not ans:
-            return ""
-        if ans.lower() in ("skip", "keep", "default"):
-            return ""
-        cleaned, warns = _validate_tokens_input(ans)
+        if not ans or ans.lower() in ("skip", "keep", "default"):
+            return None
+        if ans.lower() == "clear":
+            return {}
+        try:
+            changes, warns = playlists.parse_words(shlex.split(ans))
+        except ValueError as e:
+            changes, warns = {}, [str(e)]
         if not warns:
-            return cleaned
+            return changes
         for w in warns:
             ctx.say(ctx.ui.yellow("! " + w))
         ctx.say("  examples: 2/day | 30m | due 2027-01-15 | shuffle 2/day | days mon,wed")
 
 
+def _save_entry(ctx, bm, changes: dict | None = None, drop: tuple = ()):
+    """Edit one playlist entry in playlists.toml, keeping every other entry as it is."""
+    raw = ctx.raw
+    entry = dict(raw.playlists[bm.line_no])
+    for k in drop:
+        entry.pop(k, None)
+    entry.update(changes or {})
+    raw.playlists[bm.line_no] = entry
+    ctx.save_playlists(raw)
+
+
+def _remember(ctx, key: str):
+    bm = ctx.bm_by_key.get(key)
+    if bm:
+        ctx.state.known_bookmarks[key] = bm.tokens_raw
+
+
+def _show(val) -> str:
+    if isinstance(val, bool):
+        return "on" if val else "off"
+    return str(val) if val not in ("", None) else "(none)"
+
+
 def onboard_bookmarks(ctx):
-    """Detect newly pasted/edited bookmarks; explain understanding or prompt to configure."""
+    """Detect newly pasted or edited playlists; explain understanding or offer to configure."""
     if not ctx.bookmarks:
         return
     known = ctx.state.known_bookmarks
-    changed_file = False
 
     for bm in list(ctx.bookmarks):
         prev = known.get(bm.key)
@@ -144,39 +167,32 @@ def onboard_bookmarks(ctx):
                 ctx.note(f"understood: {ctx.lib.title(bm)} -> {ctx.ui.describe_schedule(bm, ctx)}")
                 continue
 
-            # Unconfigured newly added bookmark
             ctx.lib.ensure([bm], missing_only=True)
             title = ctx.lib.title(bm)
             c = ctx.lib.cached(bm)
             extra = ""
             if c and c.get("entries"):
-                dur = sum(max(0, e["d"]) for e in c["entries"])
-                extra = f" ({len(c['entries'])} videos, {T.fmt_dur(dur)})"
-            ctx.say(ctx.ui.bold(f"New bookmark: {title}{extra} under '{bm.area}'"))
+                total = sum(max(0, e["d"]) for e in c["entries"])
+                extra = f" ({len(c['entries'])} videos, {T.fmt_dur(total)})"
+            ctx.say(ctx.ui.bold(f"New playlist: {title}{extra} under '{bm.area}'"))
             ctx.say(f"  understood as: {ctx.ui.describe_schedule(bm, ctx)}")
 
             if ctx.can_prompt():
-                toks = _prompt_schedule_tokens(
+                changes = _ask_schedule(
                     ctx,
                     "  configure? [Enter = keep default, or e.g. '2/day', '30m', 'due 2027-01-15', 'shuffle']: ",
                 )
-                if toks:
-                    text = fsutil.read_text(ctx.paths.bookmarks) or ""
-                    new_text = parser.update_line_tokens(text, bm, title, toks)
-                    fsutil.atomic_write(ctx.paths.bookmarks, new_text, backup=ctx.paths.bookmarks_bak, dry=ctx.dry)
-                    changed_file = True
-                    known[bm.key] = toks
+                if changes:
+                    _save_entry(ctx, bm, changes)
+                    _remember(ctx, bm.key)
+                    updated = ctx.bm_by_key.get(bm.key)
+                    if updated:
+                        ctx.say(f"  saved: {title} -> {ctx.ui.describe_schedule(updated, ctx)}")
                     continue
             known[bm.key] = bm.tokens_raw
         elif prev != bm.tokens_raw:
             known[bm.key] = bm.tokens_raw
             ctx.note(f"updated: {ctx.lib.title(bm)} -> {ctx.ui.describe_schedule(bm, ctx)}")
-
-    if changed_file and not ctx.dry:
-        ctx.reparse_bookmarks()
-        for bm in ctx.bookmarks:
-            if bm.key in known:
-                ctx.say(f"  saved: {ctx.lib.title(bm)} -> {ctx.ui.describe_schedule(bm, ctx)}")
 
 
 # ------------------------------------------------------------------ Daily
@@ -407,45 +423,40 @@ def cmd_regen(ctx, args):
     show_list(ctx)
 
 
-# ------------------------------------------------------------------ Library
+# ---------------------------------------------------------------- Library
 
 @command("add", "Library", "yt add [URL] [area] [schedule...]", "add a YouTube playlist or video from CLI")
 def cmd_add(ctx, args):
     if not args:
         if not ctx.can_prompt():
-            ctx.say(C.MSG["usage"].format(text="add URL [area] [tokens...]"))
+            ctx.say(C.MSG["usage"].format(text="add URL [area] [schedule...]"))
             return
         url_str = ctx.ask("YouTube URL: ").strip()
         if not url_str:
             return
-        rest_args = []
+        rest: list[str] = []
     else:
-        url_str = args[0]
-        rest_args = list(args[1:])
+        url_str, rest = args[0], list(args[1:])
 
     try:
-        ref = urls.parse(url_str)
+        link = urls.parse(url_str)
     except ValueError as e:
         ctx.say(ctx.ui.red(f"! {e}"))
         return
 
-    if ref.id in ctx.bm_by_key:
-        existing = ctx.bm_by_key[ref.id]
-        ctx.say(f"already tracked on line {existing.line_no + 1} ({existing.area})")
+    if link.id in ctx.bm_by_key:
+        existing = ctx.bm_by_key[link.id]
+        ctx.say(f"already tracked as playlist #{existing.line_no + 1} ({existing.area})")
         return
 
-    area = ""
-    tok_words = []
-    if rest_args:
-        # Check if first arg looks like a schedule token vs an area name
-        probe_warns: list[str] = []
-        parser.parse_tokens([rest_args[0]], 1, probe_warns)
-        if not probe_warns:
-            tok_words = rest_args
+    # The first word is an area unless it parses as a schedule word.
+    area, words = "", []
+    if rest:
+        _, probe_warns = playlists.parse_words([rest[0]])
+        if probe_warns:
+            area, words = rest[0], rest[1:]
         else:
-            area = rest_args[0]
-            tok_words = rest_args[1:]
-
+            words = rest
     if not area:
         if ctx.can_prompt():
             areas = []
@@ -462,24 +473,24 @@ def cmd_add(ctx, args):
         else:
             area = C.INBOX_AREA
 
-    tokens_str = ""
-    if tok_words:
-        tokens_str, warns = _validate_tokens_input(" ".join(tok_words), label="add")
+    changes: dict = {}
+    if words:
+        changes, warns = playlists.parse_words(words)
         if warns:
             for w in warns:
                 ctx.say(ctx.ui.red("! " + w))
             return
-    elif ctx.can_prompt() and not rest_args:
-        tokens_str = _prompt_schedule_tokens(
+    elif ctx.can_prompt() and not rest:
+        changes = _ask_schedule(
             ctx,
             "Schedule [Enter = 1/day, or e.g. '2/day', '30m', 'due 2027-01-15', 'shuffle']: ",
-        ) or ""
+        ) or {}
 
-    title = ref.id
+    title = ""
     try:
-        data = ctx.source.playlist(ref.id) if ref.kind == "playlist" else ctx.source.video(ref.id)
-        title = data.get("title") or ref.id
-        ctx.state.cache[ref.id] = {
+        data = ctx.source.playlist(link.id) if link.kind == "playlist" else ctx.source.video(link.id)
+        title = data.get("title") or ""
+        ctx.state.cache[link.id] = {
             "fetched": ctx.now.isoformat(timespec="seconds"),
             "title": title,
             "entries": [
@@ -489,34 +500,33 @@ def cmd_add(ctx, args):
             "skipped": int(data.get("skipped", 0)),
         }
     except Exception as e:
-        ctx.note(f"added offline (will fetch title/videos later: {str(e)[:100]})")
+        ctx.note(f"added offline (title and videos fetched later: {str(e)[:100]})")
 
-    text = fsutil.read_text(ctx.paths.bookmarks) or ""
-    new_text = parser.add_line(text, area, title, urls.canonical(ref), tokens_str)
-    fsutil.atomic_write(ctx.paths.bookmarks, new_text, backup=ctx.paths.bookmarks_bak, dry=ctx.dry)
-    if not ctx.dry:
-        ctx.reparse_bookmarks()
-        bm = ctx.bm_by_key.get(ref.id)
-        if bm:
-            ctx.state.known_bookmarks[bm.key] = bm.tokens_raw
-            ctx.say(C.MSG["added_line"].format(area=area, title=title))
-            ctx.say(f"  understood as: {ctx.ui.describe_schedule(bm, ctx)}")
-            return
-    ctx.say(C.MSG["added_line"].format(area=area, title=title))
+    entry = {"url": urls.canonical(link), "area": area}
+    if title:
+        entry["title"] = title
+    entry.update(changes)
+    ctx.raw.playlists.append(entry)
+    ctx.save_playlists(ctx.raw)
+
+    ctx.say(C.MSG["added_line"].format(area=area, title=title or link.id))
+    bm = ctx.bm_by_key.get(link.id)
+    if bm:
+        _remember(ctx, link.id)
+        ctx.say(f"  understood as: {ctx.ui.describe_schedule(bm, ctx)}")
 
 
-@command("set", "Library", "yt set NAME [tokens...]", "change scheduling options for a playlist from CLI")
+@command("set", "Library", "yt set NAME [schedule...]", "replace scheduling options for a playlist (clear resets)")
 def cmd_set(ctx, args):
+    bm = None
+    tok_args: list[str] = []
     if not args:
         if not ctx.can_prompt():
-            ctx.say(C.MSG["usage"].format(text="set NAME [tokens... | clear]"))
+            ctx.say(C.MSG["usage"].format(text="set NAME [schedule... | clear]"))
             return
         bm = choose_bookmark(ctx, ctx.bookmarks)
-        tok_args = []
     else:
-        # Try matching longest query prefix that finds a bookmark
-        bm = None
-        tok_args = []
+        # Longest leading query that matches a playlist names it; the rest are schedule words.
         for split in range(len(args), 0, -1):
             hits = match_bookmarks(ctx, " ".join(args[:split]))
             if hits:
@@ -535,32 +545,23 @@ def cmd_set(ctx, args):
             ctx.say(f"{title}: {ctx.ui.describe_schedule(bm, ctx)}")
             return
         ctx.say(f"{title} currently: {ctx.ui.describe_schedule(bm, ctx)}")
-        new_toks = _prompt_schedule_tokens(
-            ctx,
-            "New schedule [Enter = cancel, 'clear' = reset to defaults]: ",
-        )
-        if new_toks == "":
+        changes = _ask_schedule(ctx, "New schedule [Enter = cancel, 'clear' = reset to defaults]: ")
+        if changes is None:
             return
-        if new_toks and new_toks.lower() == "clear":
-            new_toks = ""
     elif tok_args == ["clear"]:
-        new_toks = ""
+        changes = {}
     else:
-        new_toks, warns = _validate_tokens_input(" ".join(tok_args), label="set")
+        changes, warns = playlists.parse_words(tok_args)
         if warns:
             for w in warns:
                 ctx.say(ctx.ui.red("! " + w))
             return
 
-    text = fsutil.read_text(ctx.paths.bookmarks) or ""
-    new_text = parser.update_line_tokens(text, bm, title, new_toks)
-    fsutil.atomic_write(ctx.paths.bookmarks, new_text, backup=ctx.paths.bookmarks_bak, dry=ctx.dry)
-    if not ctx.dry:
-        ctx.reparse_bookmarks()
-        updated = ctx.bm_by_key.get(bm.key)
-        if updated:
-            ctx.state.known_bookmarks[updated.key] = updated.tokens_raw
-            ctx.say(f"updated {title}: {ctx.ui.describe_schedule(updated, ctx)}")
+    _save_entry(ctx, bm, changes, drop=C.CLEARABLE)
+    _remember(ctx, bm.key)
+    updated = ctx.bm_by_key.get(bm.key)
+    if updated:
+        ctx.say(f"updated {title}: {ctx.ui.describe_schedule(updated, ctx)}")
 
 
 @command("pause", "Library", "yt pause NAME", "pause a playlist without deleting it")
@@ -571,15 +572,8 @@ def cmd_pause(ctx, args):
     bm = resolve_one(ctx, " ".join(args))
     if not bm:
         return
-    toks = bm.tokens_raw.split()
-    if "pause" not in [t.lower() for t in toks]:
-        toks.append("pause")
-    text = fsutil.read_text(ctx.paths.bookmarks) or ""
-    new_text = parser.update_line_tokens(text, bm, ctx.lib.title(bm), " ".join(toks))
-    fsutil.atomic_write(ctx.paths.bookmarks, new_text, backup=ctx.paths.bookmarks_bak, dry=ctx.dry)
-    if not ctx.dry:
-        ctx.reparse_bookmarks()
-        ctx.state.known_bookmarks[bm.key] = " ".join(toks)
+    _save_entry(ctx, bm, {"paused": True})
+    _remember(ctx, bm.key)
     ctx.say(f"paused: {ctx.lib.title(bm)}")
 
 
@@ -591,17 +585,12 @@ def cmd_unpause(ctx, args):
     bm = resolve_one(ctx, " ".join(args))
     if not bm:
         return
-    toks = [t for t in bm.tokens_raw.split() if t.lower() != "pause"]
-    text = fsutil.read_text(ctx.paths.bookmarks) or ""
-    new_text = parser.update_line_tokens(text, bm, ctx.lib.title(bm), " ".join(toks))
-    fsutil.atomic_write(ctx.paths.bookmarks, new_text, backup=ctx.paths.bookmarks_bak, dry=ctx.dry)
-    if not ctx.dry:
-        ctx.reparse_bookmarks()
-        ctx.state.known_bookmarks[bm.key] = " ".join(toks)
+    _save_entry(ctx, bm, drop=("paused",))
+    _remember(ctx, bm.key)
     ctx.say(f"unpaused: {ctx.lib.title(bm)}")
 
 
-@command("rm", "Library", "yt rm NAME", "remove a playlist/video from yt-bookmarks.md")
+@command("rm", "Library", "yt rm NAME", "remove a playlist from playlists.toml")
 def cmd_rm(ctx, args):
     if not args:
         ctx.say(C.MSG["usage"].format(text="rm NAME"))
@@ -615,11 +604,9 @@ def cmd_rm(ctx, args):
         if ans not in ("y", "yes"):
             ctx.say("cancelled")
             return
-    text = fsutil.read_text(ctx.paths.bookmarks) or ""
-    new_text = parser.remove_line(text, bm)
-    fsutil.atomic_write(ctx.paths.bookmarks, new_text, backup=ctx.paths.bookmarks_bak, dry=ctx.dry)
-    if not ctx.dry:
-        ctx.reparse_bookmarks()
+    raw = ctx.raw
+    raw.playlists.pop(bm.line_no)
+    ctx.save_playlists(raw)
     ctx.say(f"removed: {title}")
 
 
@@ -642,19 +629,19 @@ def cmd_watched(ctx, args):
         ctx.say(C.MSG["usage"].format(text="watched VIDEO_URL"))
         return
     try:
-        ref = urls.parse(args[0])
+        link = urls.parse(args[0])
     except ValueError as e:
         ctx.say(ctx.ui.red(f"! {e}"))
         return
-    if ref.kind != "video":
+    if link.kind != "video":
         ctx.say(C.MSG["usage"].format(text="watched VIDEO_URL"))
         return
-    ctx.state.watched[ref.id] = ctx.day_iso
-    ctx.state.resume.pop(ref.id, None)
-    ctx.state.chunks.pop(ref.id, None)
-    ctx.say(C.MSG["marked_watched"].format(title=ref.id))
+    ctx.state.watched[link.id] = ctx.day_iso
+    ctx.state.resume.pop(link.id, None)
+    ctx.state.chunks.pop(link.id, None)
+    ctx.say(C.MSG["marked_watched"].format(title=link.id))
     for bm in ctx.bookmarks:
-        if any(e.id == ref.id for e in ctx.lib.entries(bm)):
+        if any(e.id == link.id for e in ctx.lib.entries(bm)):
             actions.check_complete(ctx, bm)
 
 
@@ -686,9 +673,9 @@ def cmd_refresh(ctx, args):
             )
 
 
-# --------------------------------------------------------- Inspect & Setup
+# ----------------------------------------------------------- Inspect & Setup
 
-@command("check", "Inspect", "yt check", "validate config & bookmarks offline and explain schedule")
+@command("check", "Inspect", "yt check", "validate config & playlists offline and explain schedule")
 def cmd_check(ctx, args):
     if ctx.warnings:
         ctx.say(ctx.ui.yellow(f"Found {len(ctx.warnings)} warning(s):"))
@@ -697,7 +684,7 @@ def cmd_check(ctx, args):
         ctx.warnings.clear()
         ctx.exit_code = 2
     else:
-        ctx.say(ctx.ui.green("config.md and yt-bookmarks.md: OK (0 warnings)"))
+        ctx.say(ctx.ui.green("config.toml and playlists.toml: OK (0 warnings)"))
 
     if not ctx.bookmarks:
         ctx.say(C.MSG["no_bookmarks"])
@@ -709,11 +696,9 @@ def cmd_check(ctx, args):
         if bm.area != area:
             area = bm.area
             ctx.say(ctx.ui.bold(area))
-        title = ctx.lib.title(bm)
-        summary = ctx.ui.describe_schedule(bm, ctx)
         c = ctx.lib.cached(bm)
         cache_info = f" ({len(ctx.lib.entries(bm))} videos)" if c else " (not fetched yet)"
-        ctx.say(f"  {title}{cache_info}: {summary}")
+        ctx.say(f"  {ctx.lib.title(bm)}{cache_info}: {ctx.ui.describe_schedule(bm, ctx)}")
 
 
 @command("why", "Inspect", "yt why", "explain what each playlist did today and why")
@@ -721,20 +706,25 @@ def cmd_why(ctx, args):
     if not ctx.bookmarks:
         ctx.say(C.MSG["no_bookmarks"])
         return
-    hb_by_key = {h.get("key"): h for h in ctx.today.held_back}
-    generated_today = ctx.today.date == ctx.day_iso
+    generated = ctx.today.date == ctx.day_iso
+    # Only today's plan may be described. A stored plan from a previous day is stale.
+    held_by_key = {h.get("key"): h for h in ctx.today.held_back} if generated else {}
     for bm in ctx.bookmarks:
         ctx.say(ctx.ui.bold(f"{bm.area} / {ctx.lib.title(bm)}"))
         ctx.say(f"  schedule: {ctx.ui.describe_schedule(bm, ctx)}")
-        c = ctx.lib.cached(bm)
-        if not c:
+        cache = ctx.lib.cached(bm)
+        if not cache:
             ctx.say("  not fetched yet: run refresh")
             continue
-        w, t = ctx.lib.progress(bm)
-        ctx.say(f"  {t} usable videos, {w} watched, {c.get('skipped', 0)} hidden")
+        watched, total = ctx.lib.progress(bm)
+        ctx.say(f"  {total} usable videos, {watched} watched, {cache.get('skipped', 0)} hidden")
         block = scheduler.explain_blockers(bm, ctx)
-        picks = [p for p in ctx.today.items if p.key == bm.key and not p.skipped]
-        hb = hb_by_key.get(bm.key)
+        picks = (
+            [p for p in ctx.today.items if p.key == bm.key and not p.skipped]
+            if generated
+            else []
+        )
+        hb = held_by_key.get(bm.key)
         if picks:
             ctx.say(
                 "  today: "
@@ -749,7 +739,7 @@ def cmd_why(ctx, args):
             ctx.say("  sits out today: " + ", ".join(block))
         elif not ctx.lib.candidates(bm):
             ctx.say("  nothing left unwatched")
-        elif not generated_today:
+        elif not generated:
             ctx.say("  not generated yet")
         else:
             ctx.say("  not scheduled today")
@@ -767,10 +757,10 @@ def cmd_status(ctx, args):
         if b.area != area:
             area = b.area
             ctx.say(ctx.ui.bold(area.upper()))
-        w, t = ctx.lib.progress(b)
-        frac = w / t if t else 0.0
+        watched, total = ctx.lib.progress(b)
+        frac = watched / total if total else 0.0
         left = ctx.lib.remaining_sec(b)
-        bits = [f"{ctx.lib.title(b)} {ctx.ui.bar(frac)} {w}/{t}"]
+        bits = [f"{ctx.lib.title(b)} {ctx.ui.bar(frac)} {watched}/{total}"]
         if t:
             bits.append(f"{T.fmt_dur(left)} left")
             if t - w > 0:
@@ -783,7 +773,7 @@ def cmd_status(ctx, args):
             if b.due < ctx.day:
                 bits.append(ctx.ui.red("overdue"))
             else:
-                dl, _, need, need_vids = scheduler.due_pace(b, ctx)
+                _, _, need, need_vids = scheduler.due_pace(b, ctx)
                 flag = f"due {b.due.isoformat()}"
                 over_b = ctx.config.daily_budget > 0 and need > ctx.config.daily_budget
                 over_v = ctx.config.daily_videos > 0 and need_vids > ctx.config.daily_videos
@@ -800,80 +790,41 @@ def cmd_status(ctx, args):
         ctx.say("  " + f" {C.SYM_DOT} ".join(bits))
 
 
-@command("config", "Setup", "yt config [KEY [VALUE] | prune]", "view, change, or prune settings in config.md")
+@command("config", "Setup", "yt config [KEY [VALUE]]", "view or change settings in config.toml")
 def cmd_config(ctx, args):
     if not args:
         ctx.say(f"config file: {ctx.paths.config}")
-        for k, default in C.CONFIG_DEFAULTS.items():
-            src = "config.md" if k in ctx.config.raw else "default"
-            val = ctx.config.raw.get(k, str(default) if default != "" else "(none)")
-            ctx.say(f"  {k:14} = {val or '(none)':10} [{src}]  {ctx.ui.dim(C.CONFIG_HELP[k])}")
+        for key, default in C.CONFIG_DEFAULTS.items():
+            explicit = key in ctx.config_raw
+            val = ctx.config_raw[key] if explicit else default
+            src = "config.toml" if explicit else "default"
+            ctx.say(f"  {key:15} = {_show(val):10} [{src}]  {ctx.ui.dim(C.CONFIG_HELP[key])}")
         return
 
-    if args[0].lower() in ("prune", "--prune"):
-        lines = ["// yt settings. One 'key: value' per line. Lines starting with // are notes.", ""]
-        for k, d in C.CONFIG_DEFAULTS.items():
-            val = ctx.config.raw.get(k, d)
-            lines += [f"// {C.CONFIG_HELP[k]}", f"{k}: {val}", ""]
-        new_text = "\n".join(lines) + "\n"
-        bak = ctx.paths.config.with_name(ctx.paths.config.name + ".bak")
-        fsutil.atomic_write(ctx.paths.config, new_text, backup=bak, dry=ctx.dry)
-        ctx.notes = [n for n in ctx.notes if "retired v1 setting" not in n]
-        ctx.say(f"pruned {ctx.paths.config} to v2 settings (backup: {bak.name})")
-        return
-
-    raw_key = args[0].lower()
-    key = C.CONFIG_ALIASES.get(raw_key, raw_key)
+    key = args[0].lower()
     if key not in C.CONFIG_DEFAULTS:
         ctx.say(ctx.ui.red(f"! unknown setting '{args[0]}'"))
         return
     if len(args) == 1:
-        val = ctx.config.raw.get(key, str(C.CONFIG_DEFAULTS[key]) or "(none)")
-        ctx.say(f"{key} = {val}  ({C.CONFIG_HELP[key]})")
+        val = ctx.config_raw.get(key, C.CONFIG_DEFAULTS[key])
+        ctx.say(f"{key} = {_show(val)}  ({C.CONFIG_HELP[key]})")
         return
 
-    val = " ".join(args[1:]).strip()
-    if val in ("none", "clear", "off") and key == "rest_day":
-        val = ""
-    text = fsutil.read_text(ctx.paths.config) or _config_template()
-    new_text = parser.set_config_key(text, key, val)
-    _, warns, _ = parser.parse_config(new_text)
-    if warns:
-        for w in warns:
-            ctx.say(ctx.ui.red("! " + w))
+    text = " ".join(args[1:]).strip()
+    if key == "rest_day" and text.lower() in ("none", "clear", "off"):
+        text = ""
+    try:
+        new_text = config.set_value(fsutil.read_text(ctx.paths.config), key, text)
+    except ValueError as e:
+        ctx.say(ctx.ui.red(f"! {e}"))
         return
     fsutil.atomic_write(ctx.paths.config, new_text, dry=ctx.dry)
-    ctx.say(f"set {key}: {val or '(none)'}")
+    ctx.say(f"set {key}: {text or '(none)'}")
 
 
-def _config_template() -> str:
-    lines = ["// yt settings. One 'key: value' per line. Lines starting with // are notes.", ""]
-    for k, d in C.CONFIG_DEFAULTS.items():
-        lines += [f"// {C.CONFIG_HELP[k]}", f"{k}: {d}", ""]
-    return "\n".join(lines)
-
-
-def _bookmarks_template() -> str:
-    return "\n".join([
-        "> Paste YouTube playlist or video URLs under a heading.",
-        "> Area defaults go under the heading; line modifiers go after a link in any order:",
-        ">   ordered | shuffle   2/day   30m   due 2027-01-15   days mon,wed   from 4   reverse   pause",
-        ">",
-        "> Example:",
-        "> ## Guitar",
-        "> daily: 2",
-        "> - https://www.youtube.com/playlist?list=PL...",
-        "",
-        "## Inbox",
-        "",
-        "<!-- paste links below, or run: yt add URL -->",
-        "",
-    ])
-
-
-@command("init", "Setup", "yt init", "create starter config.md and yt-bookmarks.md")
+@command("init", "Setup", "yt init", "create starter config.toml and playlists.toml")
 def cmd_init(ctx, args):
-    for path, text in ((ctx.paths.config, _config_template()), (ctx.paths.bookmarks, _bookmarks_template())):
+    for path, text in ((ctx.paths.config, config.template()), (ctx.paths.playlists, playlists.TEMPLATE)):
         if path.exists():
             ctx.say(C.MSG["init_exists"].format(path=path))
         else:
@@ -891,17 +842,17 @@ def cmd_doctor(ctx, args):
     except ImportError:
         exe = shutil.which("yt-dlp")
         ctx.say(f"yt-dlp binary: {exe}" if exe else "yt-dlp: NOT FOUND (pip install yt-dlp)")
-    ctx.say(f"void: {p.void} ({'ok' if p.void.exists() else 'MISSING'})")
+    ctx.say(f"data folder: {p.data_dir} ({'ok' if p.data_dir.exists() else 'MISSING'})")
     for label, path in (
         ("config", p.config),
-        ("bookmarks", p.bookmarks),
+        ("playlists", p.playlists),
         ("state", p.state),
-        ("log", p.log(ctx.day.year)),
+        ("log", p.watchlog(ctx.day.year)),
     ):
         ctx.say(f"{label}: {path} ({'ok' if path.exists() else 'absent'})")
     try:
-        p.control.mkdir(parents=True, exist_ok=True)
-        probe = p.control / ".write-test"
+        p.data_dir.mkdir(parents=True, exist_ok=True)
+        probe = p.data_dir / ".write-test"
         probe.write_text("x", encoding="utf-8")
         probe.unlink()
         ctx.say("write access: ok")
@@ -909,7 +860,7 @@ def cmd_doctor(ctx, args):
         ctx.say(f"write access: FAILED ({e})")
     live = [b for b in ctx.bookmarks if not b.pause]
     skipped = sum(c.get("skipped", 0) for c in ctx.state.cache.values())
-    ctx.say(f"tracked: {len(live)} active of {len(ctx.bookmarks)} lines; hidden unavailable: {skipped}")
+    ctx.say(f"tracked: {len(live)} active of {len(ctx.bookmarks)} playlists; hidden unavailable: {skipped}")
     for b in ctx.bookmarks:
         c = ctx.lib.cached(b)
         info = f"{len(c['entries'])} videos, fetched {c['fetched']}" if c else "not fetched"
@@ -919,12 +870,9 @@ def cmd_doctor(ctx, args):
 @command("install", "Setup", "yt install", "write launcher shortcuts for Termux or Linux")
 def cmd_install(ctx, args):
     here = Path(__file__).resolve()
-    # If running inside a single-file zipapp archive (e.g. dist/yt.py), point to the archive itself
+    # Inside a zipapp (dist/yt.py), ytlib sits under the archive itself.
     entry = here.parents[1]
-    if entry.is_file():
-        script = entry
-    else:
-        script = here.parents[1] / C.ENTRY_SCRIPT
+    script = entry if entry.is_file() else here.parents[1] / C.ENTRY_SCRIPT
     termux = "com.termux" in os.environ.get("PREFIX", "") or "com.termux" in sys.executable
     targets = []
     if termux:
@@ -960,4 +908,5 @@ def cmd_help(ctx, args):
             if g == grp:
                 ctx.say(f"  {name:10} {summary:52} {ctx.ui.dim(usage)}")
     ctx.say(ctx.ui.dim("Prompt shortcuts: bare numbers '1 3' = done, '+ NAME' = more, 's N' = skip, 'q' = quit"))
-    ctx.say(ctx.ui.dim("Flags: --dry  --date YYYY-MM-DD  --void PATH  --no-prompt  --source NAME  -v"))
+    ctx.say(ctx.ui.dim("Schedule words: 2/day  30m  1h  due 2027-01-15  days mon,wed  from 4  shuffle  reverse  pause"))
+    ctx.say(ctx.ui.dim("Flags: --dry  --date YYYY-MM-DD  --data-dir PATH  --no-prompt  --source NAME  -v"))
